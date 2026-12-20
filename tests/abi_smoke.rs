@@ -1,8 +1,29 @@
 //! Integration smoke test with scripted test doubles, not real GTK or libmpv.
 use std::fs;
 use std::path::Path;
-use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+fn run_with_timeout(command: &mut Command) -> Output {
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("тестовый процесс завис при открытии или закрытии");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
 
 fn compile(source: &str, output: &Path) -> bool {
     match Command::new("cc")
@@ -38,13 +59,16 @@ fn ffi_smoke_with_test_doubles() {
     ));
     let media = temp.join("тестовый файл.mkv");
     let log = temp.join("log");
+    let subtitle = temp.join("внешние субтитры.srt");
+    fs::write(&subtitle, b"1\n00:00:00,000 --> 00:00:01,000\nHello\n").unwrap();
     fs::write(&media, b"fake media, intentionally not decoded").unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
-        .arg(&media)
-        .env("LD_LIBRARY_PATH", &temp)
-        .env("NEXORA_TEST_LOG", &log)
-        .output()
-        .unwrap();
+    let result = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &log)
+            .env("NEXORA_TEST_SUBTITLE", &subtitle),
+    );
     assert!(
         result.status.success(),
         "{}",
@@ -56,11 +80,34 @@ fn ffi_smoke_with_test_doubles() {
     assert!(lines.contains("command:cycle:pause"), "{lines}");
     assert!(lines.contains("command:seek:-5"), "{lines}");
     assert!(lines.contains("command:set:speed"), "{lines}");
+    assert!(lines.contains("command:set:aid:5"), "{lines}");
+    assert!(lines.contains("command:set:sid:2"), "{lines}");
+    assert!(lines.contains("command:set:sid:no"), "{lines}");
+    assert!(
+        lines.contains(&format!("command:sub-add:{}:select", subtitle.display())),
+        "{lines}"
+    );
     assert!(lines.contains("render-frame"), "{lines}");
     assert!(!lines.contains("load-before-render"), "{lines}");
+    let (before_actions, after_actions) = lines
+        .split_once("gtk:actions")
+        .expect("нет маркера пользовательских действий");
     assert!(
-        !lines.contains("command:set:volume"),
-        "programmatic volume update should not generate a command: {lines}"
+        !before_actions.contains("command:set:volume"),
+        "обновление интерфейса не должно менять громкость: {lines}"
+    );
+    assert!(
+        !before_actions.contains("command:set:aid") && !before_actions.contains("command:set:sid"),
+        "обновление дорожек не должно менять выбор: {lines}"
+    );
+    assert!(after_actions.contains("command:set:volume:55"), "{lines}");
+    assert!(
+        after_actions.contains("command:seek:45.000:absolute+exact"),
+        "{lines}"
+    );
+    assert!(
+        after_actions.contains("gtk:fullscreen") && after_actions.contains("gtk:unfullscreen"),
+        "{lines}"
     );
     assert!(!lines.contains("terminate-before-free"), "{lines}");
     assert!(!lines.contains("terminate-with-event-waiter"), "{lines}");
@@ -70,12 +117,12 @@ fn ffi_smoke_with_test_doubles() {
     );
     assert!(media.exists(), "media must not be removed");
     let drop_log = temp.join("drop-log");
-    let dropped = Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
-        .env("LD_LIBRARY_PATH", &temp)
-        .env("NEXORA_TEST_LOG", &drop_log)
-        .env("NEXORA_TEST_DROP", &media)
-        .output()
-        .unwrap();
+    let dropped = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &drop_log)
+            .env("NEXORA_TEST_DROP", &media),
+    );
     assert!(
         dropped.status.success(),
         "{}",
@@ -85,18 +132,80 @@ fn ffi_smoke_with_test_doubles() {
         .unwrap()
         .contains("command:loadfile:"));
     let chooser_log = temp.join("chooser-log");
-    let chooser = Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
-        .env("LD_LIBRARY_PATH", &temp)
-        .env("NEXORA_TEST_LOG", &chooser_log)
-        .env("NEXORA_TEST_CHOOSER", &media)
-        .output()
-        .unwrap();
+    let chooser = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &chooser_log)
+            .env("NEXORA_TEST_CHOOSER", &media),
+    );
     assert!(
         chooser.status.success(),
         "{}",
         String::from_utf8_lossy(&chooser.stderr)
     );
     assert!(fs::read_to_string(chooser_log)
+        .unwrap()
+        .contains("command:loadfile:"));
+    let failed_log = temp.join("failed-log");
+    let failed = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &failed_log)
+            .env("NEXORA_TEST_FAIL_LOAD", "1"),
+    );
+    assert!(failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("Ошибка команды воспроизведения"));
+    let failed_lines = fs::read_to_string(failed_log).unwrap();
+    assert!(
+        !failed_lines.contains("command:cycle:pause"),
+        "неудачная загрузка не должна считаться воспроизведением: {failed_lines}"
+    );
+    let async_log = temp.join("async-failed-log");
+    let async_failed = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &async_log)
+            .env("NEXORA_TEST_FAIL_LOAD_ASYNC", "1"),
+    );
+    assert!(async_failed.status.success());
+    assert!(String::from_utf8_lossy(&async_failed.stderr).contains("Команда не выполнена"));
+    let async_lines = fs::read_to_string(async_log).unwrap();
+    assert!(
+        !async_lines.contains("command:cycle:pause"),
+        "ошибка асинхронной загрузки должна сбросить состояние: {async_lines}"
+    );
+    let dialogs_log = temp.join("dialogs-log");
+    let dialogs = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &dialogs_log)
+            .env("NEXORA_TEST_SUBTITLE_OPEN", "1")
+            .env("NEXORA_TEST_FILE_DIALOG_OPEN", "1"),
+    );
+    assert!(dialogs.status.success());
+    let dialogs_lines = fs::read_to_string(dialogs_log).unwrap();
+    assert!(
+        dialogs_lines.contains("gtk:subtitle-dialog-destroy"),
+        "{dialogs_lines}"
+    );
+    assert!(
+        dialogs_lines.contains("gtk:file-dialog-destroy"),
+        "{dialogs_lines}"
+    );
+    let gl_log = temp.join("gl-log");
+    let gl = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &gl_log)
+            .env("NEXORA_TEST_GL_FAIL", "1"),
+    );
+    assert!(gl.status.success());
+    assert!(String::from_utf8_lossy(&gl.stderr).contains("Не удалось создать OpenGL-поверхность"));
+    assert!(!fs::read_to_string(gl_log)
         .unwrap()
         .contains("command:loadfile:"));
     fs::remove_dir_all(temp).unwrap();

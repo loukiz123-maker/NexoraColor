@@ -8,9 +8,22 @@
 
 typedef struct { int event_id; int error; uint64_t request; void *data; } Event;
 typedef struct { const char *name; int format; void *data; } Property;
+typedef struct Node Node;
+typedef struct { int num; Node *values; char **keys; } NodeList;
+struct Node { union { char *string; int flag; int64_t i64; NodeList *list; } value; int format; };
+static char *keys[] = {"type", "id", "lang", "title", "selected"};
+static Node audio_a[] = {{{.string="audio"},1},{{.i64=3},4},{{.string="kk"},1},{{.string="Қазақша"},1},{{.flag=1},3}};
+static Node audio_b[] = {{{.string="audio"},1},{{.i64=5},4},{{.string="ru"},1},{{.string="Русский"},1},{{.flag=0},3}};
+static Node subs[] = {{{.string="sub"},1},{{.i64=2},4},{{.string="en"},1},{{.string="English"},1},{{.flag=0},3}};
+static NodeList maps[] = {{5,audio_a,keys},{5,audio_b,keys},{5,subs,keys}};
+static Node track_values[] = {{{.list=&maps[0]},8},{{.list=&maps[1]},8},{{.list=&maps[2]},8}};
+static NodeList track_array = {3,track_values,NULL};
+static Node track_node = {{.list=&track_array},7};
+static Property track_property = {"track-list",6,&track_node};
 static Event event;
 static int initialized, render_ready;
 static _Atomic int updates, active_waiters;
+static _Atomic uint64_t failed_request;
 static void (*update_cb)(void *);
 static void *update_data;
 static double duration = 90.0, time_pos = 12.0, volume = 75.0;
@@ -26,8 +39,10 @@ const char *mpv_error_string(int error) { (void)error; return "test error"; }
 int mpv_observe_property(void *p,uint64_t id,const char *name,int format) { (void)p;(void)id;(void)name;(void)format; return 0; }
 int mpv_command_async(void *p,uint64_t id,const char **args) {
     (void)p; (void)id;
-    char buf[1024]; snprintf(buf,sizeof(buf),"command:%s:%s",args[0],args[1]?args[1]:""); log_line(buf);
+    char buf[1024]; snprintf(buf,sizeof(buf),"command:%s:%s:%s:%s",args[0],args[1]?args[1]:"",args[1]&&args[2]?args[2]:"",args[1]&&args[2]&&args[3]?args[3]:""); log_line(buf);
     if(!strcmp(args[0],"loadfile")) {
+        if (getenv("NEXORA_TEST_FAIL_LOAD")) return -12;
+        if (getenv("NEXORA_TEST_FAIL_LOAD_ASYNC")) { failed_request=id; return 0; }
         if (!render_ready) { log_line("load-before-render"); return -1; }
         updates=1; if(update_cb) update_cb(update_data);
     }
@@ -35,7 +50,11 @@ int mpv_command_async(void *p,uint64_t id,const char **args) {
 }
 const Event *mpv_wait_event(void *p,double timeout) {
     (void)p;(void)timeout; active_waiters++; memset(&event,0,sizeof(event));
-    if(updates && prop_index < 4) { event.event_id=22; event.data=&props[prop_index++]; }
+    uint64_t request=atomic_exchange(&failed_request,0);
+    if(request) { event.event_id=5; event.error=-12; event.request=request; }
+    else if(updates && prop_index < 4) { event.event_id=22; event.data=&props[prop_index++]; }
+    else if(updates && prop_index == 4) { event.event_id=8; prop_index++; }
+    else if(updates && prop_index == 5) { event.event_id=22; event.data=&track_property; prop_index++; }
     else usleep(1000);
     active_waiters--; return &event;
 }

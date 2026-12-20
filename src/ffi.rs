@@ -94,6 +94,7 @@ api!(Gtk, h,
     gtk_label_set_max_width_chars: unsafe extern "C" fn(Ptr, c_int),
     gtk_combo_box_text_new: unsafe extern "C" fn() -> Ptr,
     gtk_combo_box_text_append_text: unsafe extern "C" fn(Ptr, *const c_char),
+    gtk_combo_box_text_remove_all: unsafe extern "C" fn(Ptr),
     gtk_combo_box_set_active: unsafe extern "C" fn(Ptr, c_int),
     gtk_combo_box_get_active: unsafe extern "C" fn(Ptr) -> c_int,
     gtk_scale_new_with_range: unsafe extern "C" fn(c_int, f64, f64, f64) -> Ptr,
@@ -159,6 +160,28 @@ pub struct MpvProperty {
     pub name: *const c_char,
     pub format: c_int,
     pub data: Ptr,
+}
+// ABI layout from mpv/client.h. Nodes and their pointees are owned by mpv
+// and only valid until the next mpv_wait_event call.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union MpvNodeValue {
+    pub string: *mut c_char,
+    pub flag: c_int,
+    pub int64: i64,
+    pub list: *mut MpvNodeList,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct MpvNode {
+    pub value: MpvNodeValue,
+    pub format: c_int,
+}
+#[repr(C)]
+pub struct MpvNodeList {
+    pub num: c_int,
+    pub values: *mut MpvNode,
+    pub keys: *mut *mut c_char,
 }
 #[repr(C)]
 pub struct MpvEndFile {

@@ -7,11 +7,12 @@
 
 typedef struct Signal { const char *name; void (*callback)(void); void *data; unsigned long id; int blocked; struct Signal *next; } Signal;
 typedef struct Obj { const char *tag; char *label; char *path; double value; Signal *signals; struct Obj *next; } Obj;
-static Obj *objects, *area, *window;
+static Obj *objects, *area, *window, *seek_scale, *volume_scale;
 static unsigned long next_id=1;
 static int (*timer)(void *); static void *timer_data;
 static Obj *obj(const char *tag) { Obj *p=calloc(1,sizeof(*p));p->tag=tag;p->next=objects;objects=p;return p; }
 static Signal *sig(Obj *o,const char *name) { for(Signal *s=o->signals;s;s=s->next) if(!strcmp(s->name,name)) return s;return NULL; }
+static void log_line(const char *text) { const char *f=getenv("NEXORA_TEST_LOG"); if (!f) return; FILE *fp=fopen(f,"a"); if(fp){fprintf(fp,"%s\n",text);fclose(fp);} }
 static void emit0(Obj *o,const char *name) { Signal *s=sig(o,name);if(s&&!s->blocked)((void(*)(void*,void*))s->callback)(o,s->data); }
 static Obj *button(const char *name) { for(Obj *p=objects;p;p=p->next) if(!strcmp(p->tag,"button")&&p->label&&!strcmp(p->label,name)) return p;return NULL; }
 void *gtk_application_new(const char *id,unsigned int flags) { (void)id;(void)flags;return obj("app"); }
@@ -32,8 +33,8 @@ void gtk_window_set_title(void*a,const char*b){(void)a;(void)b;}
 void gtk_window_set_default_size(void*a,int b,int c){(void)a;(void)b;(void)c;}
 void gtk_window_set_child(void*a,void*b){(void)a;(void)b;}
 void gtk_window_present(void *w){(void)w;if(area)emit0(area,"realize");}
-void gtk_window_fullscreen(void*a){(void)a;}
-void gtk_window_unfullscreen(void*a){(void)a;}
+void gtk_window_fullscreen(void*a){(void)a;log_line("gtk:fullscreen");}
+void gtk_window_unfullscreen(void*a){(void)a;log_line("gtk:unfullscreen");}
 #define VOID_INT(n) void n(void*a,int b){(void)a;(void)b;}
 VOID_INT(gtk_widget_set_hexpand) VOID_INT(gtk_widget_set_vexpand)
 VOID_INT(gtk_widget_set_margin_top) VOID_INT(gtk_widget_set_margin_bottom)
@@ -55,22 +56,24 @@ void gtk_label_set_xalign(void*a,float b){(void)a;(void)b;}
 void gtk_label_set_ellipsize(void*a,int b){(void)a;(void)b;}
 void gtk_label_set_max_width_chars(void*a,int b){(void)a;(void)b;}
 void *gtk_combo_box_text_new(void){return obj("combo");}
-void gtk_combo_box_text_append_text(void*a,const char*b){(void)a;(void)b;}
+void gtk_combo_box_text_append_text(Obj*o,const char*b){if(!o->label)o->label=strdup(b);}
+void gtk_combo_box_text_remove_all(Obj*o){free(o->label);o->label=NULL;}
 void gtk_combo_box_set_active(Obj*o,int i){o->value=i;emit0(o,"changed");}
 int gtk_combo_box_get_active(Obj*o){return (int)o->value;}
-void *gtk_scale_new_with_range(int a,double b,double c,double d){(void)a;(void)b;(void)c;(void)d;return obj("scale");}
+void *gtk_scale_new_with_range(int a,double b,double c,double d){(void)a;(void)b;(void)c;(void)d;Obj*o=obj("scale");if(!seek_scale)seek_scale=o;else volume_scale=o;return o;}
 double gtk_range_get_value(Obj*o){return o->value;}
 void gtk_range_set_value(Obj*o,double v){o->value=v;emit0(o,"value-changed");}
 void *gtk_gl_area_new(void){area=obj("glarea");return area;}
 void gtk_gl_area_make_current(void*a){(void)a;}
-void *gtk_gl_area_get_error(void*a){(void)a;return NULL;}
+void *gtk_gl_area_get_error(void*a){(void)a;return getenv("NEXORA_TEST_GL_FAIL")?(void*)1:NULL;}
 VOID_INT(gtk_gl_area_set_auto_render)
 void gtk_gl_area_queue_render(Obj*a){Signal*s=sig(a,"render");if(s)((int(*)(void*,void*,void*))s->callback)(a,NULL,s->data);}
 void glGetIntegerv(unsigned int name,int *value){(void)name;*value=7;}
-void *gtk_file_chooser_native_new(const char*a,void*b,int c,const char*d,const char*e){(void)a;(void)b;(void)c;(void)d;(void)e;return obj("dialog");}
-void *gtk_file_chooser_get_file(void*a){Obj*dialog=a;const char*path=getenv("NEXORA_TEST_CHOOSER");(void)dialog;if(!path)return NULL;Obj*f=obj("file");f->path=(char*)path;return f;}
-void gtk_native_dialog_show(void*a){Obj*dialog=a;Signal*s=sig(dialog,"response");if(s&&getenv("NEXORA_TEST_CHOOSER"))((void(*)(void*,int,void*))s->callback)(a,-3,s->data);}
-void gtk_native_dialog_destroy(void*a){(void)a;}
+void *gtk_file_chooser_native_new(const char*a,void*b,int c,const char*d,const char*e){(void)b;(void)c;(void)d;(void)e;Obj*o=obj("dialog");o->label=strdup(a);return o;}
+static const char *dialog_path(Obj*dialog){return getenv(dialog->label&&!strcmp(dialog->label,"Открыть субтитры")?"NEXORA_TEST_SUBTITLE":"NEXORA_TEST_CHOOSER");}
+void *gtk_file_chooser_get_file(void*a){Obj*dialog=a;const char*path=dialog_path(dialog);if(!path)return NULL;Obj*f=obj("file");f->path=(char*)path;return f;}
+void gtk_native_dialog_show(void*a){Obj*dialog=a;Signal*s=sig(dialog,"response");if(s&&dialog_path(dialog))((void(*)(void*,int,void*))s->callback)(a,-3,s->data);}
+void gtk_native_dialog_destroy(void*a){Obj*o=a;if(o->label&&!strcmp(o->label,"Открыть субтитры"))log_line("gtk:subtitle-dialog-destroy");else log_line("gtk:file-dialog-destroy");}
 void *gtk_event_controller_key_new(void){return obj("controller");}
 void *gtk_settings_get_default(void){return NULL;}
 void g_object_set(void*a,const char*b,...){(void)a;(void)b;}
@@ -88,9 +91,22 @@ int g_application_run(Obj*app,int argc,char **argv){
     }
     usleep(30000);
     if(timer)timer(timer_data);
+    log_line("gtk:actions");
+    if(volume_scale)gtk_range_set_value(volume_scale,55);
+    if(seek_scale)gtk_range_set_value(seek_scale,500);
+    Obj *full=button("Полный экран");if(full)emit0(full,"clicked");
+    for(Obj*o=objects;o;o=o->next) if(!strcmp(o->tag,"controller")){
+        Signal*s=sig(o,"key-pressed");if(s)((int(*)(void*,unsigned int,unsigned int,unsigned int,void*))s->callback)(o,0xff1b,0,0,s->data);break;
+    }
     Obj *pause=button("Пауза");if(!pause)pause=button("Воспроизвести");if(pause)emit0(pause,"clicked");
     Obj *back=button("−5 с");if(back)emit0(back,"clicked");
-    for(Obj*o=objects;o;o=o->next) if(!strcmp(o->tag,"combo")){gtk_combo_box_set_active(o,4);break;}
+    for(Obj*o=objects;o;o=o->next) if(!strcmp(o->tag,"combo")&&o->label){
+        if(!strcmp(o->label,"0,5×"))gtk_combo_box_set_active(o,4);
+        else if(!strcmp(o->label,"Без аудио"))gtk_combo_box_set_active(o,2);
+        else if(!strcmp(o->label,"Отключены")){gtk_combo_box_set_active(o,1);gtk_combo_box_set_active(o,0);}
+    }
+    if(getenv("NEXORA_TEST_SUBTITLE") || getenv("NEXORA_TEST_SUBTITLE_OPEN")){Obj*sub=button("Открыть субтитры");if(sub)emit0(sub,"clicked");}
+    if(getenv("NEXORA_TEST_FILE_DIALOG_OPEN")){Obj*open=button("Открыть файл");if(open)emit0(open,"clicked");}
     if(timer)timer(timer_data);
     if(window){Signal*s=sig(window,"close-request");if(s)((int(*)(void*,void*))s->callback)(window,s->data);}
     if(area)emit0(area,"unrealize");

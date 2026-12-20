@@ -1,4 +1,5 @@
 mod ffi;
+mod tracks;
 
 use ffi::{Api, GlFbo, GlInit, MpvEndFile, MpvProperty, Ptr, RenderParam};
 use std::ffi::{c_char, c_int, c_uint, CStr, CString, OsString};
@@ -9,11 +10,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
+use tracks::{Kind as TrackKind, Track};
 
 const APP_ID: &str = "io.github.loukiz123_maker.NexoraPlay";
 const FLAG_HANDLES_OPEN: c_uint = 1 << 2;
 const FORMAT_FLAG: c_int = 3;
 const FORMAT_DOUBLE: c_int = 5;
+const FORMAT_NODE: c_int = 6;
 const EVENT_COMMAND_REPLY: c_int = 5;
 const EVENT_END_FILE: c_int = 7;
 const EVENT_FILE_LOADED: c_int = 8;
@@ -38,8 +41,12 @@ fn time_text(seconds: f64) -> String {
 
 #[derive(Debug)]
 enum PlayerEvent {
-    CommandError(c_int),
+    CommandError {
+        request_id: u64,
+        error: c_int,
+    },
     FileLoaded,
+    Tracks(Vec<Track>),
     End {
         reason: c_int,
         error: c_int,
@@ -71,9 +78,10 @@ unsafe fn copy_event(event: *const ffi::MpvEvent) -> Option<PlayerEvent> {
         return None;
     }
     match (*event).id {
-        EVENT_COMMAND_REPLY if (*event).error < 0 => {
-            Some(PlayerEvent::CommandError((*event).error))
-        }
+        EVENT_COMMAND_REPLY if (*event).error < 0 => Some(PlayerEvent::CommandError {
+            request_id: (*event).reply_userdata,
+            error: (*event).error,
+        }),
         EVENT_FILE_LOADED => Some(PlayerEvent::FileLoaded),
         EVENT_END_FILE if !(*event).data.is_null() => {
             let data = &*((*event).data as *const MpvEndFile);
@@ -87,7 +95,16 @@ unsafe fn copy_event(event: *const ffi::MpvEvent) -> Option<PlayerEvent> {
             if p.name.is_null() {
                 return None;
             }
-            let name = match CStr::from_ptr(p.name).to_bytes() {
+            let property_name = CStr::from_ptr(p.name).to_bytes();
+            if property_name == b"track-list" {
+                let copied = if p.format == FORMAT_NODE && !p.data.is_null() {
+                    tracks::copy_track_list(p.data.cast())
+                } else {
+                    Vec::new()
+                };
+                return Some(PlayerEvent::Tracks(copied));
+            }
+            let name = match property_name {
                 b"duration" => PropertyName::Duration,
                 b"time-pos" => PropertyName::TimePos,
                 b"pause" => PropertyName::Pause,
@@ -165,6 +182,18 @@ struct State {
     title: Ptr,
     pause_button: Ptr,
     mute_button: Ptr,
+    audio_combo: Ptr,
+    subtitle_combo: Ptr,
+    subtitle_button: Ptr,
+    audio_handler: usize,
+    subtitle_handler: usize,
+    audio_ids: Vec<i64>,
+    subtitle_ids: Vec<i64>,
+    media_loaded: bool,
+    media_generation: u64,
+    subtitle_dialog_generation: Option<u64>,
+    file_dialog: Ptr,
+    subtitle_dialog: Ptr,
     seek: Ptr,
     elapsed: Ptr,
     total: Ptr,
@@ -183,6 +212,7 @@ struct State {
     needs_frame: Box<AtomicBool>,
     timer: c_uint,
     request_id: u64,
+    load_request_id: Option<u64>,
     events: mpsc::Receiver<PlayerEvent>,
     event_running: Arc<AtomicBool>,
     event_thread: Option<JoinHandle<()>>,
@@ -227,6 +257,7 @@ impl State {
                 ("pause", FORMAT_FLAG),
                 ("mute", FORMAT_FLAG),
                 ("volume", FORMAT_DOUBLE),
+                ("track-list", FORMAT_NODE),
             ] {
                 let result = (api.mpv.mpv_observe_property)(mpv, 0, c(name).as_ptr(), format);
                 if result < 0 {
@@ -261,6 +292,18 @@ impl State {
             title: null_mut(),
             pause_button: null_mut(),
             mute_button: null_mut(),
+            audio_combo: null_mut(),
+            subtitle_combo: null_mut(),
+            subtitle_button: null_mut(),
+            audio_handler: 0,
+            subtitle_handler: 0,
+            audio_ids: Vec::new(),
+            subtitle_ids: Vec::new(),
+            media_loaded: false,
+            media_generation: 0,
+            subtitle_dialog_generation: None,
+            file_dialog: null_mut(),
+            subtitle_dialog: null_mut(),
             seek: null_mut(),
             elapsed: null_mut(),
             total: null_mut(),
@@ -279,6 +322,7 @@ impl State {
             needs_frame: Box::new(AtomicBool::new(false)),
             timer: 0,
             request_id: 0,
+            load_request_id: None,
             events,
             event_running,
             event_thread: Some(event_thread),
@@ -290,9 +334,9 @@ impl State {
             (self.api.gtk.gtk_label_set_text)(self.status, c(text).as_ptr());
         }
     }
-    unsafe fn command_bytes(&mut self, args: &[&[u8]]) {
+    unsafe fn command_bytes(&mut self, args: &[&[u8]]) -> Option<u64> {
         if self.closed || self.mpv.is_null() {
-            return;
+            return None;
         }
         let args = match args
             .iter()
@@ -302,7 +346,7 @@ impl State {
             Ok(args) => args,
             Err(_) => {
                 self.status("Недопустимое имя файла или параметр.");
-                return;
+                return None;
             }
         };
         let mut pointers: Vec<*const c_char> = args.iter().map(|s| s.as_ptr()).collect();
@@ -314,11 +358,14 @@ impl State {
                 "Ошибка команды воспроизведения: {}",
                 self.api.error(result)
             ));
+            None
+        } else {
+            Some(self.request_id)
         }
     }
     unsafe fn command(&mut self, args: &[&str]) {
         let values: Vec<&[u8]> = args.iter().map(|v| v.as_bytes()).collect();
-        self.command_bytes(&values);
+        let _ = self.command_bytes(&values);
     }
     unsafe fn open_path(&mut self, path: PathBuf) {
         if !path.is_file() {
@@ -328,6 +375,9 @@ impl State {
             ));
             return;
         }
+        self.media_generation = self.media_generation.wrapping_add(1);
+        self.media_loaded = false;
+        self.clear_tracks();
         self.pending = Some(path);
         self.has_media = false;
         self.duration = 0.0;
@@ -354,10 +404,11 @@ impl State {
             (self.api.gtk.gtk_label_set_text)(self.title, c(&label).as_ptr());
             self.status("Открытие файла…");
             self.command(&["set", "pause", "no"]);
-            self.command_bytes(&[b"loadfile", path.as_os_str().as_bytes(), b"replace"]);
+            self.load_request_id =
+                self.command_bytes(&[b"loadfile", path.as_os_str().as_bytes(), b"replace"]);
             self.current_file = Some(path);
-            self.ended = false;
-            self.has_media = true;
+            self.has_media = self.load_request_id.is_some();
+            self.ended = !self.has_media;
         }
     }
     unsafe fn initialize_render(&mut self) {
@@ -479,10 +530,34 @@ impl State {
                 break;
             };
             match event {
-                PlayerEvent::CommandError(error) => {
+                PlayerEvent::CommandError { request_id, error } => {
+                    if self.load_request_id == Some(request_id) {
+                        self.load_request_id = None;
+                        self.has_media = false;
+                        self.ended = true;
+                        self.media_loaded = false;
+                        self.clear_tracks();
+                        (self.api.gtk.gtk_button_set_label)(
+                            self.pause_button,
+                            c"Воспроизвести".as_ptr(),
+                        );
+                    }
                     self.status(&format!("Команда не выполнена: {}", self.api.error(error)))
                 }
-                PlayerEvent::FileLoaded => self.status("Воспроизведение"),
+                PlayerEvent::FileLoaded => {
+                    self.load_request_id = None;
+                    self.media_loaded = true;
+                    if !self.subtitle_button.is_null() && self.subtitle_dialog_generation.is_none()
+                    {
+                        (self.api.gtk.gtk_widget_set_sensitive)(self.subtitle_button, 1);
+                    }
+                    self.status("Воспроизведение");
+                }
+                PlayerEvent::Tracks(tracks) => {
+                    if self.has_media {
+                        self.update_tracks(&tracks);
+                    }
+                }
                 PlayerEvent::End { reason, error } if reason == 4 || reason == 0 => {
                     self.ended = true;
                     (self.api.gtk.gtk_button_set_label)(
@@ -490,6 +565,8 @@ impl State {
                         c"Воспроизвести".as_ptr(),
                     );
                     if reason == 4 {
+                        self.media_loaded = false;
+                        self.clear_tracks();
                         self.status(&format!("Не удалось воспроизвести файл: {}. Проверьте доступ к файлу и кодеки mpv.", self.api.error(error)));
                     } else {
                         self.status("Воспроизведение завершено");
@@ -502,6 +579,66 @@ impl State {
         if !self.area.is_null() && self.needs_frame.swap(false, Ordering::AcqRel) {
             (self.api.gtk.gtk_gl_area_queue_render)(self.area);
         }
+    }
+    unsafe fn clear_tracks(&mut self) {
+        self.audio_ids.clear();
+        self.subtitle_ids.clear();
+        if self.audio_combo.is_null() {
+            return;
+        }
+        let g = &self.api.gtk;
+        (g.g_signal_handler_block)(self.audio_combo, self.audio_handler);
+        (g.gtk_combo_box_text_remove_all)(self.audio_combo);
+        (g.gtk_combo_box_text_append_text)(self.audio_combo, c"Нет аудиодорожек".as_ptr());
+        (g.gtk_combo_box_set_active)(self.audio_combo, 0);
+        (g.g_signal_handler_unblock)(self.audio_combo, self.audio_handler);
+        (g.gtk_widget_set_sensitive)(self.audio_combo, 0);
+        (g.g_signal_handler_block)(self.subtitle_combo, self.subtitle_handler);
+        (g.gtk_combo_box_text_remove_all)(self.subtitle_combo);
+        (g.gtk_combo_box_text_append_text)(self.subtitle_combo, c"Отключены".as_ptr());
+        (g.gtk_combo_box_set_active)(self.subtitle_combo, 0);
+        (g.g_signal_handler_unblock)(self.subtitle_combo, self.subtitle_handler);
+        (g.gtk_widget_set_sensitive)(self.subtitle_combo, 0);
+        (g.gtk_widget_set_sensitive)(self.subtitle_button, 0);
+    }
+    unsafe fn update_tracks(&mut self, tracks: &[Track]) {
+        if self.audio_combo.is_null() {
+            return;
+        }
+        let g = &self.api.gtk;
+        (g.g_signal_handler_block)(self.audio_combo, self.audio_handler);
+        (g.gtk_combo_box_text_remove_all)(self.audio_combo);
+        self.audio_ids.clear();
+        (g.gtk_combo_box_text_append_text)(self.audio_combo, c"Без аудио".as_ptr());
+        let mut selected_audio = 0;
+        for track in tracks.iter().filter(|t| t.kind == TrackKind::Audio) {
+            self.audio_ids.push(track.id);
+            if track.selected {
+                selected_audio = self.audio_ids.len() as c_int;
+            }
+            (g.gtk_combo_box_text_append_text)(self.audio_combo, c(&track.label()).as_ptr());
+        }
+        (g.gtk_combo_box_set_active)(self.audio_combo, selected_audio);
+        (g.g_signal_handler_unblock)(self.audio_combo, self.audio_handler);
+        (g.gtk_widget_set_sensitive)(self.audio_combo, (!self.audio_ids.is_empty()) as c_int);
+        (g.g_signal_handler_block)(self.subtitle_combo, self.subtitle_handler);
+        (g.gtk_combo_box_text_remove_all)(self.subtitle_combo);
+        (g.gtk_combo_box_text_append_text)(self.subtitle_combo, c"Отключены".as_ptr());
+        self.subtitle_ids.clear();
+        let mut selected_subtitle = 0;
+        for track in tracks.iter().filter(|t| t.kind == TrackKind::Subtitle) {
+            self.subtitle_ids.push(track.id);
+            if track.selected {
+                selected_subtitle = self.subtitle_ids.len() as c_int;
+            }
+            (g.gtk_combo_box_text_append_text)(self.subtitle_combo, c(&track.label()).as_ptr());
+        }
+        (g.gtk_combo_box_set_active)(self.subtitle_combo, selected_subtitle);
+        (g.g_signal_handler_unblock)(self.subtitle_combo, self.subtitle_handler);
+        (g.gtk_widget_set_sensitive)(
+            self.subtitle_combo,
+            (!self.subtitle_ids.is_empty()) as c_int,
+        );
     }
     unsafe fn property(&mut self, name: PropertyName, value: PropertyValue) {
         match (name, value) {
@@ -613,12 +750,31 @@ unsafe extern "C" fn on_timer(data: Ptr) -> c_int {
     (!s.closed) as c_int
 }
 unsafe extern "C" fn on_close(_: Ptr, data: Ptr) -> c_int {
-    let s = &mut *(data as *mut State);
-    s.closed = true;
-    s.cleanup_render();
-    if s.timer != 0 {
-        (s.api.gtk.g_source_remove)(s.timer);
-        s.timer = 0;
+    // Destroy outstanding native dialogs before the application state disappears.
+    // Do not hold a Rust borrow across GTK calls that may dispatch callbacks.
+    let (file_dialog, subtitle_dialog, destroy, unref) = {
+        let s = &mut *(data as *mut State);
+        s.closed = true;
+        s.cleanup_render();
+        if s.timer != 0 {
+            (s.api.gtk.g_source_remove)(s.timer);
+            s.timer = 0;
+        }
+        let file = std::mem::replace(&mut s.file_dialog, null_mut());
+        let subtitle = std::mem::replace(&mut s.subtitle_dialog, null_mut());
+        s.subtitle_dialog_generation = None;
+        (
+            file,
+            subtitle,
+            s.api.gtk.gtk_native_dialog_destroy,
+            s.api.gtk.g_object_unref,
+        )
+    };
+    for dialog in [file_dialog, subtitle_dialog] {
+        if !dialog.is_null() {
+            destroy(dialog);
+            unref(dialog);
+        }
     }
     0
 }
@@ -626,6 +782,9 @@ unsafe extern "C" fn on_open_button(_: Ptr, data: Ptr) {
     // Native dialogs may emit signals during show; don't hold a state borrow.
     let (dialog, show) = {
         let s = &mut *(data as *mut State);
+        if s.closed || !s.file_dialog.is_null() {
+            return;
+        }
         let dialog = (s.api.gtk.gtk_file_chooser_native_new)(
             c"Открыть файл".as_ptr(),
             s.window,
@@ -637,6 +796,7 @@ unsafe extern "C" fn on_open_button(_: Ptr, data: Ptr) {
             s.status("Не удалось открыть системный диалог файлов.");
             return;
         }
+        s.file_dialog = dialog;
         s.api
             .connect(dialog, "response", on_file_response as *const (), data);
         (dialog, s.api.gtk.gtk_native_dialog_show)
@@ -645,7 +805,11 @@ unsafe extern "C" fn on_open_button(_: Ptr, data: Ptr) {
 }
 unsafe extern "C" fn on_file_response(dialog: Ptr, response: c_int, data: Ptr) {
     let s = &mut *(data as *mut State);
-    if response == -3 {
+    if s.file_dialog != dialog {
+        return;
+    }
+    s.file_dialog = null_mut();
+    if response == -3 && !s.closed {
         // GTK_RESPONSE_ACCEPT
         let file = (s.api.gtk.gtk_file_chooser_get_file)(dialog);
         if !file.is_null() {
@@ -723,6 +887,94 @@ unsafe extern "C" fn on_seek(range: Ptr, data: Ptr) {
         let pos = (s.api.gtk.gtk_range_get_value)(range) / 1000.0 * s.duration;
         s.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]);
     }
+}
+unsafe extern "C" fn on_audio_track(combo: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    let index = (s.api.gtk.gtk_combo_box_get_active)(combo);
+    if index == 0 {
+        s.command(&["set", "aid", "no"]);
+    } else if index > 0 {
+        if let Some(id) = usize::try_from(index - 1)
+            .ok()
+            .and_then(|i| s.audio_ids.get(i))
+            .copied()
+        {
+            s.command(&["set", "aid", &id.to_string()]);
+        }
+    }
+}
+unsafe extern "C" fn on_subtitle_track(combo: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    let index = (s.api.gtk.gtk_combo_box_get_active)(combo);
+    if index == 0 {
+        s.command(&["set", "sid", "no"]);
+    } else if let Some(id) = usize::try_from(index - 1)
+        .ok()
+        .and_then(|i| s.subtitle_ids.get(i))
+        .copied()
+    {
+        s.command(&["set", "sid", &id.to_string()]);
+    }
+}
+unsafe extern "C" fn on_open_subtitles(_: Ptr, data: Ptr) {
+    let (dialog, show) = {
+        let s = &mut *(data as *mut State);
+        if !s.media_loaded || s.subtitle_dialog_generation.is_some() {
+            return;
+        }
+        let dialog = (s.api.gtk.gtk_file_chooser_native_new)(
+            c"Открыть субтитры".as_ptr(),
+            s.window,
+            0,
+            c"Открыть".as_ptr(),
+            c"Отмена".as_ptr(),
+        );
+        if dialog.is_null() {
+            s.status("Не удалось открыть диалог субтитров.");
+            return;
+        }
+        s.subtitle_dialog_generation = Some(s.media_generation);
+        s.subtitle_dialog = dialog;
+        (s.api.gtk.gtk_widget_set_sensitive)(s.subtitle_button, 0);
+        s.api
+            .connect(dialog, "response", on_subtitle_response as *const (), data);
+        (dialog, s.api.gtk.gtk_native_dialog_show)
+    };
+    show(dialog);
+}
+unsafe extern "C" fn on_subtitle_response(dialog: Ptr, response: c_int, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    if s.subtitle_dialog != dialog {
+        return;
+    }
+    s.subtitle_dialog = null_mut();
+    let generation = s.subtitle_dialog_generation.take();
+    if s.media_loaded {
+        (s.api.gtk.gtk_widget_set_sensitive)(s.subtitle_button, 1);
+    }
+    if response == -3 && generation == Some(s.media_generation) && s.media_loaded {
+        let file = (s.api.gtk.gtk_file_chooser_get_file)(dialog);
+        if !file.is_null() {
+            let path = (s.api.gtk.g_file_get_path)(file);
+            if !path.is_null() {
+                let bytes = CStr::from_ptr(path).to_bytes().to_vec();
+                (s.api.gtk.g_free)(path.cast());
+                let file_path = PathBuf::from(OsString::from_vec(bytes));
+                if file_path.is_file() {
+                    s.command_bytes(&[b"sub-add", file_path.as_os_str().as_bytes(), b"select"]);
+                } else {
+                    s.status("Файл субтитров не найден или недоступен.");
+                }
+            } else {
+                s.status("Можно открывать только локальные файлы субтитров.");
+            }
+            (s.api.gtk.g_object_unref)(file);
+        }
+    } else if response == -3 && generation != Some(s.media_generation) {
+        s.status("Файл сменился: выберите субтитры заново.");
+    }
+    (s.api.gtk.gtk_native_dialog_destroy)(dialog);
+    (s.api.gtk.g_object_unref)(dialog);
 }
 unsafe extern "C" fn on_speed(combo: Ptr, data: Ptr) {
     let s = &mut *(data as *mut State);
@@ -913,6 +1165,36 @@ unsafe fn create_window(data: Ptr) {
     (g.gtk_box_append)(controls, full);
     (g.gtk_box_append)(root, controls);
 
+    let tracks = (g.gtk_box_new)(0, 8);
+    (g.gtk_box_append)(tracks, (g.gtk_label_new)(c"Аудио".as_ptr()));
+    s.audio_combo = (g.gtk_combo_box_text_new)();
+    (g.gtk_widget_set_hexpand)(s.audio_combo, 1);
+    (g.gtk_widget_set_tooltip_text)(s.audio_combo, c"Звуковая дорожка".as_ptr());
+    s.audio_handler = s
+        .api
+        .connect(s.audio_combo, "changed", on_audio_track as *const (), data);
+    (g.gtk_box_append)(tracks, s.audio_combo);
+    (g.gtk_box_append)(tracks, (g.gtk_label_new)(c"Субтитры".as_ptr()));
+    s.subtitle_combo = (g.gtk_combo_box_text_new)();
+    (g.gtk_widget_set_hexpand)(s.subtitle_combo, 1);
+    (g.gtk_widget_set_tooltip_text)(s.subtitle_combo, c"Дорожка субтитров".as_ptr());
+    s.subtitle_handler = s.api.connect(
+        s.subtitle_combo,
+        "changed",
+        on_subtitle_track as *const (),
+        data,
+    );
+    (g.gtk_box_append)(tracks, s.subtitle_combo);
+    s.subtitle_button = widget_button(
+        s,
+        "Открыть субтитры",
+        "Выбрать внешний файл субтитров",
+        on_open_subtitles as *const (),
+        data,
+    );
+    (g.gtk_box_append)(tracks, s.subtitle_button);
+    (g.gtk_box_append)(root, tracks);
+
     s.status = (g.gtk_label_new)(
         c"Пробел — пауза · ← / → — перемотка · ↑ / ↓ — громкость · F / Esc — экран · , / . — кадр"
             .as_ptr(),
@@ -928,6 +1210,7 @@ unsafe fn create_window(data: Ptr) {
         .connect(drop_target, "drop", on_drop as *const (), data);
     (g.gtk_widget_add_controller)(s.window, drop_target);
     s.timer = (g.g_timeout_add)(16, Some(on_timer), data);
+    s.clear_tracks();
 }
 
 unsafe extern "C" fn on_activate(app: Ptr, data: Ptr) {
