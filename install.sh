@@ -1,35 +1,50 @@
 #!/bin/sh
-# Install for the current user; media and user configuration are never removed.
+# User-local installation. Does not remove media, settings or the old Python venv.
 set -eu
-command -v python3 >/dev/null || { echo 'Требуется python3.' >&2; exit 1; }
-python3 -c 'import PySide6' 2>/dev/null || { echo 'Установите системный пакет pyside6 (Qt 6 для Python).' >&2; exit 1; }
+command -v cargo >/dev/null || { echo 'Не найден cargo. Установите пакет rust.' >&2; exit 1; }
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 DATA_HOME=${XDG_DATA_HOME:-"$HOME/.local/share"}
-BIN_HOME=${HOME}/.local/bin
-APP_HOME="$DATA_HOME/nexoraplay"
+BIN_HOME="$HOME/.local/bin"
+APP_HOME="$DATA_HOME/nexoraplay-rust"
 DESKTOP_ID=io.github.loukiz123_maker.NexoraPlay
-mkdir -p "$APP_HOME" "$BIN_HOME" "$DATA_HOME/applications" "$DATA_HOME/icons/hicolor/scalable/apps"
-if [ -e "$BIN_HOME/nexoraplay" ] && ! grep -q 'NEXORAPLAY MANAGED LAUNCHER' "$BIN_HOME/nexoraplay"; then
-    echo "Отказ от перезаписи чужого файла: $BIN_HOME/nexoraplay" >&2; exit 1
+LAUNCHER="$BIN_HOME/nexoraplay"
+if [ -L "$LAUNCHER" ] || { [ -e "$LAUNCHER" ] && ! grep -q 'NEXORAPLAY MANAGED LAUNCHER' "$LAUNCHER"; }; then
+    echo "Отказ от перезаписи чужого файла: $LAUNCHER" >&2; exit 1
 fi
-python3 -m venv --system-site-packages "$APP_HOME/venv"
-"$APP_HOME/venv/bin/python" -m pip install 'python-mpv>=1.0.8,<2' 'setuptools>=61' wheel
-"$APP_HOME/venv/bin/python" -m pip install --no-deps --no-build-isolation "$ROOT"
-# Generate quoted desktop Exec and launcher without shell interpolation of paths.
-"$APP_HOME/venv/bin/python" - "$BIN_HOME/nexoraplay" "$APP_HOME/venv/bin/nexoraplay" "$ROOT/data/$DESKTOP_ID.desktop" "$DATA_HOME/applications/$DESKTOP_ID.desktop" <<'PY'
-import os, shlex, sys
-launcher, executable, source, target = sys.argv[1:]
-with open(launcher, 'w', encoding='utf-8') as f:
-    f.write('#!/bin/sh\n# NEXORAPLAY MANAGED LAUNCHER\nexec ' + shlex.quote(executable) + ' "$@"\n')
-os.chmod(launcher, 0o755)
-# Desktop Exec uses double quotes and backslash escaping, not shell quoting.
-quoted = '"' + launcher.replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%') + '"'
-with open(source, encoding='utf-8') as f:
-    data = f.read().replace('Exec=nexoraplay %F', 'Exec=' + quoted + ' %F')
-with open(target, 'w', encoding='utf-8') as f:
-    f.write(data)
-PY
+if [ -L "$APP_HOME" ] || [ -L "$APP_HOME/bin" ] || [ -L "$APP_HOME/bin/nexoraplay" ] || [ -L "$APP_HOME/.nexoraplay-managed" ]; then
+    echo "Отказ от установки в символическую ссылку: $APP_HOME" >&2; exit 1
+fi
+if [ -e "$APP_HOME/bin/nexoraplay" ] && [ ! -f "$APP_HOME/.nexoraplay-managed" ]; then
+    echo "Отказ от перезаписи чужого файла: $APP_HOME/bin/nexoraplay" >&2; exit 1
+fi
+(cd "$ROOT" && cargo build --release --locked)
+mkdir -p "$APP_HOME/bin" "$BIN_HOME" "$DATA_HOME/applications" "$DATA_HOME/icons/hicolor/scalable/apps"
+# Build and install first, before updating the launcher used by KDE.
+binary_tmp=$(mktemp "$APP_HOME/bin/.nexoraplay.XXXXXXXX")
+trap 'rm -f "$binary_tmp"' EXIT HUP INT TERM
+install -m 755 "$ROOT/target/release/nexoraplay" "$binary_tmp"
+mv -f "$binary_tmp" "$APP_HOME/bin/nexoraplay"
+trap - EXIT HUP INT TERM
+: > "$APP_HOME/.nexoraplay-managed"
+tmp=$(mktemp "$BIN_HOME/.nexoraplay.XXXXXXXX")
+trap 'rm -f "$tmp"' EXIT HUP INT TERM
+shell_path=$(printf '%s' "$APP_HOME/bin/nexoraplay" | sed "s/'/'\\\\''/g")
+printf '#!/bin/sh\n# NEXORAPLAY MANAGED LAUNCHER\nexec '\''%s'\'' "$@"\n' "$shell_path" > "$tmp"
+chmod 755 "$tmp"
+mv -f "$tmp" "$LAUNCHER"
+trap - EXIT HUP INT TERM
+# The desktop Exec field has its own escaping rules, not shell quoting.
+if [ -L "$DATA_HOME/applications/$DESKTOP_ID.desktop" ] || [ -L "$DATA_HOME/icons/hicolor/scalable/apps/$DESKTOP_ID.svg" ]; then
+    echo 'Отказ от перезаписи ярлыка или иконки через символическую ссылку.' >&2; exit 1
+fi
+desktop_path=$(printf '%s' "$LAUNCHER" | sed -e 's/\\/\\\\\\\\/g' -e 's/"/\\\\"/g' -e 's/`/\\\\`/g' -e 's/[$]/\\\\$/g' -e 's/%/%%/g')
+while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+        Exec=*) printf 'Exec="%s" %%f\n' "$desktop_path" ;;
+        *) printf '%s\n' "$line" ;;
+    esac
+done < "$ROOT/data/$DESKTOP_ID.desktop" > "$DATA_HOME/applications/$DESKTOP_ID.desktop"
 install -m 644 "$ROOT/data/$DESKTOP_ID.svg" "$DATA_HOME/icons/hicolor/scalable/apps/$DESKTOP_ID.svg"
 command -v update-desktop-database >/dev/null && update-desktop-database "$DATA_HOME/applications" || true
 command -v gtk-update-icon-cache >/dev/null && gtk-update-icon-cache -f -t "$DATA_HOME/icons/hicolor" >/dev/null 2>&1 || true
-printf '\nNexoraPlay установлен для текущего пользователя. Откройте его из меню KDE или запустите %s/nexoraplay\n' "$BIN_HOME"
+printf '\nNexoraPlay установлен: %s\nЗапустите его из меню KDE или через указанный путь.\n' "$LAUNCHER"

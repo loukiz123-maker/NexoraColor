@@ -1,0 +1,11 @@
+[package]
+name = "nexoraplay"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Standalone Linux media player using GTK4 and libmpv"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
