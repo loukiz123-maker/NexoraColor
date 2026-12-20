@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=NexoraPlay
+GenericName=Media Player
+GenericName[ru]=Медиаплеер
+Comment=Play local video and audio files
+Comment[ru]=Воспроизведение локального видео и музыки
+Exec=nexoraplay %F
+Icon=io.github.loukiz123_maker.NexoraPlay
+Terminal=false
+Categories=AudioVideo;Player;Video;Audio;Qt;
+MimeType=video/mp4;video/x-matroska;video/quicktime;video/webm;video/x-msvideo;video/mpeg;video/mp2t;video/ogg;audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/opus;audio/x-wav;audio/mp4;audio/aac;
+StartupWMClass=io.github.loukiz123_maker.NexoraPlay
