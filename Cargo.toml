@@ -1,9 +1,9 @@
 [package]
-name = "nexoraplay"
-version = "0.2.0"
+name = "nexoracolor"
+version = "0.1.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Standalone Linux media player using GTK4 and libmpv"
+description = "Standalone image color preview and LUT viewer"
 
 [profile.release]
 lto = true

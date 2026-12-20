@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=NexoraColor
+GenericName=Image color and LUT preview
+GenericName[ru]=Цвет и LUT для изображений
+Comment=Compare PNG images and preview .cube LUTs
+Comment[ru]=Сравнение PNG и предпросмотр LUT .cube
+Exec=nexoracolor %f
+Icon=io.github.loukiz123_maker.NexoraColor
+Terminal=false
+Categories=Graphics;Photography;2DGraphics;GTK;
+MimeType=image/png;
+StartupWMClass=io.github.loukiz123_maker.NexoraColor
