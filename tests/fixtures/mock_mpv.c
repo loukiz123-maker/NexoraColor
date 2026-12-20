@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <unistd.h>
+#include <locale.h>
 
 typedef struct { int event_id; int error; uint64_t request; void *data; } Event;
 typedef struct { const char *name; int format; void *data; } Property;
@@ -24,6 +25,7 @@ static Event event;
 static int initialized, render_ready;
 static _Atomic int updates, active_waiters;
 static _Atomic uint64_t failed_request;
+static _Atomic int seek_ms;
 static void (*update_cb)(void *);
 static void *update_data;
 static double duration = 90.0, time_pos = 12.0, volume = 75.0;
@@ -40,6 +42,11 @@ int mpv_observe_property(void *p,uint64_t id,const char *name,int format) { (voi
 int mpv_command_async(void *p,uint64_t id,const char **args) {
     (void)p; (void)id;
     char buf[1024]; snprintf(buf,sizeof(buf),"command:%s:%s:%s:%s",args[0],args[1]?args[1]:"",args[1]&&args[2]?args[2]:"",args[1]&&args[2]&&args[3]?args[3]:""); log_line(buf);
+    if(!strcmp(args[0],"seek") && args[1] && strchr(args[1], '.')) {
+        if(strcmp(setlocale(LC_NUMERIC,NULL),"C")) { log_line("bad-numeric-locale"); return -4; }
+        if(getenv("NEXORA_TEST_FAIL_SEEK")) return -4;
+        if(getenv("NEXORA_TEST_TRACK_SEEK")) seek_ms=(int)(strtod(args[1],NULL)*1000.0)+1;
+    }
     if(!strcmp(args[0],"loadfile")) {
         if (getenv("NEXORA_TEST_FAIL_LOAD")) return -12;
         if (getenv("NEXORA_TEST_FAIL_LOAD_ASYNC")) { failed_request=id; return 0; }
@@ -52,6 +59,7 @@ const Event *mpv_wait_event(void *p,double timeout) {
     (void)p;(void)timeout; active_waiters++; memset(&event,0,sizeof(event));
     uint64_t request=atomic_exchange(&failed_request,0);
     if(request) { event.event_id=5; event.error=-12; event.request=request; }
+    else if(atomic_load(&seek_ms)) { int ms=atomic_exchange(&seek_ms,0); time_pos=(ms-1)/1000.0; event.event_id=22; event.data=&props[1]; }
     else if(updates && prop_index < 4) { event.event_id=22; event.data=&props[prop_index++]; }
     else if(updates && prop_index == 4) { event.event_id=8; prop_index++; }
     else if(updates && prop_index == 5) { event.event_id=22; event.data=&track_property; prop_index++; }
@@ -64,5 +72,11 @@ int mpv_render_context_create(void **ctx,void *mpv,void *params) {
 void mpv_render_context_set_update_callback(void *ctx,void (*cb)(void *),void *data) {
     (void)ctx; update_cb=cb; update_data=data; if(cb) cb(data);
 }
-int mpv_render_context_render(void *ctx,void *params) { (void)ctx;(void)params; log_line("render-frame"); return 0; }
+int mpv_render_context_render(void *ctx,void *params) {
+    (void)ctx;
+    struct P {int kind;void *data;} *p=params;
+    struct F {int id,w,h,format;};
+    if(p[0].kind!=3 || !p[0].data || ((struct F*)p[0].data)->id!=7 || ((struct F*)p[0].data)->w!=640 || ((struct F*)p[0].data)->h!=480 || p[1].kind!=4 || !p[1].data || *(int*)p[1].data!=1 || p[2].kind!=0) log_line("bad-render-target");
+    log_line("render-frame"); return 0;
+}
 void mpv_render_context_free(void *ctx) { (void)ctx; render_ready=0; log_line("render-free"); }

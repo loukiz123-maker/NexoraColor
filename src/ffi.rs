@@ -50,6 +50,7 @@ macro_rules! api {
     }
 }
 api!(Gtk, h,
+    gtk_disable_setlocale: unsafe extern "C" fn(),
     gtk_application_new: unsafe extern "C" fn(*const c_char, c_uint) -> Ptr,
     g_application_run: unsafe extern "C" fn(Ptr, c_int, *mut *mut c_char) -> c_int,
     g_signal_connect_data: unsafe extern "C" fn(Ptr, *const c_char, Option<Callback>, Ptr, Ptr, c_uint) -> usize,
@@ -65,6 +66,7 @@ api!(Gtk, h,
     gtk_drop_target_new: unsafe extern "C" fn(usize, c_uint) -> Ptr,
     g_free: unsafe extern "C" fn(Ptr),
     gtk_application_window_new: unsafe extern "C" fn(Ptr) -> Ptr,
+    gtk_window_set_icon_name: unsafe extern "C" fn(Ptr, *const c_char),
     gtk_window_set_title: unsafe extern "C" fn(Ptr, *const c_char),
     gtk_window_set_default_size: unsafe extern "C" fn(Ptr, c_int, c_int),
     gtk_window_set_child: unsafe extern "C" fn(Ptr, Ptr),

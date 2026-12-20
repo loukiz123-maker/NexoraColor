@@ -75,6 +75,16 @@ fn ffi_smoke_with_test_doubles() {
         String::from_utf8_lossy(&result.stderr)
     );
     let lines = fs::read_to_string(&log).unwrap();
+    assert!(lines.contains("gtk:disable-setlocale"), "{lines}");
+    assert!(lines.contains("gtk:window-icon"), "{lines}");
+    assert!(lines.contains("gtk:auto-render"), "{lines}");
+    assert!(lines.contains("gtk:slider-warps"), "{lines}");
+    assert!(
+        !lines.contains("bad-render-target") && !lines.contains("bad-numeric-locale"),
+        "{lines}"
+    );
+    assert!(lines.contains("gl:flush"), "{lines}");
+    assert!(lines.contains("gl:restore-gtk-fbo"), "{lines}");
     assert!(lines.contains("render-create\n"), "{lines}");
     assert!(lines.contains("command:loadfile:"), "{lines}");
     assert!(lines.contains("command:cycle:pause"), "{lines}");
@@ -101,10 +111,12 @@ fn ffi_smoke_with_test_doubles() {
         "обновление дорожек не должно менять выбор: {lines}"
     );
     assert!(after_actions.contains("command:set:volume:55"), "{lines}");
-    assert!(
-        after_actions.contains("command:seek:45.000:absolute+exact"),
-        "{lines}"
-    );
+    for position in ["22.500", "45.000", "67.500"] {
+        assert!(
+            after_actions.contains(&format!("command:seek:{position}:absolute+exact")),
+            "{lines}"
+        );
+    }
     assert!(
         after_actions.contains("gtk:fullscreen") && after_actions.contains("gtk:unfullscreen"),
         "{lines}"
@@ -155,7 +167,9 @@ fn ffi_smoke_with_test_doubles() {
             .env("NEXORA_TEST_FAIL_LOAD", "1"),
     );
     assert!(failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("Ошибка команды воспроизведения"));
+    assert!(
+        String::from_utf8_lossy(&failed.stderr).contains("Ошибка команды loadfile <файл> replace")
+    );
     let failed_lines = fs::read_to_string(failed_log).unwrap();
     assert!(
         !failed_lines.contains("command:cycle:pause"),
@@ -170,7 +184,8 @@ fn ffi_smoke_with_test_doubles() {
             .env("NEXORA_TEST_FAIL_LOAD_ASYNC", "1"),
     );
     assert!(async_failed.status.success());
-    assert!(String::from_utf8_lossy(&async_failed.stderr).contains("Команда не выполнена"));
+    assert!(String::from_utf8_lossy(&async_failed.stderr)
+        .contains("Команда loadfile <файл> replace не выполнена"));
     let async_lines = fs::read_to_string(async_log).unwrap();
     assert!(
         !async_lines.contains("command:cycle:pause"),
@@ -194,6 +209,46 @@ fn ffi_smoke_with_test_doubles() {
     assert!(
         dialogs_lines.contains("gtk:file-dialog-destroy"),
         "{dialogs_lines}"
+    );
+    let seek_update_log = temp.join("seek-update-log");
+    let seek_update = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &seek_update_log)
+            .env("NEXORA_TEST_TRACK_SEEK", "1"),
+    );
+    assert!(seek_update.status.success());
+    let seek_update_lines = fs::read_to_string(seek_update_log).unwrap();
+    let (_, actions) = seek_update_lines.split_once("gtk:actions").unwrap();
+    assert!(
+        actions.matches("gtk:elapsed:1:07").count() >= 2,
+        "целевое время и отложенное обновление mpv: {actions}"
+    );
+    let diag_log = temp.join("diag-log");
+    let diag = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &diag_log)
+            .env("NEXORAPLAY_GL_DEBUG", "1"),
+    );
+    assert!(diag.status.success());
+    assert!(String::from_utf8_lossy(&diag.stderr)
+        .contains("центральный пиксель RGBA=[10, 20, 30, 255]"));
+    let seek_log = temp.join("seek-failed-log");
+    let seek_failed = run_with_timeout(
+        Command::new(env!("CARGO_BIN_EXE_nexoraplay"))
+            .arg(&media)
+            .env("LD_LIBRARY_PATH", &temp)
+            .env("NEXORA_TEST_LOG", &seek_log)
+            .env("NEXORA_TEST_FAIL_SEEK", "1"),
+    );
+    assert!(seek_failed.status.success());
+    let seek_errors = String::from_utf8_lossy(&seek_failed.stderr);
+    assert!(
+        seek_errors.contains("Ошибка команды seek 45.000 absolute+exact (код -4)"),
+        "{seek_errors}"
     );
     let gl_log = temp.join("gl-log");
     let gl = run_with_timeout(

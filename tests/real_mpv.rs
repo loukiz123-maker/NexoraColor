@@ -185,16 +185,16 @@ fn libmpv_with_null_audio_and_video_outputs() {
         assert_eq!(mpv.get_flag("pause"), Some(true));
         mpv.set("volume", "37");
         assert!((mpv.get_double("volume").unwrap_or(-1.0) - 37.0).abs() < 0.1);
-        mpv.run(&[b"seek", b"3", b"absolute+exact"]);
+        mpv.run(&[b"seek", b"3.250", b"absolute+exact"]);
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline
-            && (mpv.get_double("time-pos").unwrap_or(-1.0) - 3.0).abs() > 0.5
+            && (mpv.get_double("time-pos").unwrap_or(-1.0) - 3.25).abs() > 0.5
         {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(
-            (mpv.get_double("time-pos").unwrap_or(-1.0) - 3.0).abs() <= 0.5,
-            "Перемотка не достигла 3 секунд"
+            (mpv.get_double("time-pos").unwrap_or(-1.0) - 3.25).abs() <= 0.5,
+            "Перемотка не достигла 3,25 секунды"
         );
         if let Some(video) = std::env::var_os("NEXORA_TEST_VIDEO") {
             let video = PathBuf::from(video);

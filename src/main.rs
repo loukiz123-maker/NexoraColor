@@ -2,6 +2,7 @@ mod ffi;
 mod tracks;
 
 use ffi::{Api, GlFbo, GlInit, MpvEndFile, MpvProperty, Ptr, RenderParam};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, CStr, CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
@@ -9,7 +10,7 @@ use std::ptr::{self, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tracks::{Kind as TrackKind, Track};
 
 const APP_ID: &str = "io.github.loukiz123_maker.NexoraPlay";
@@ -39,9 +40,30 @@ fn time_text(seconds: f64) -> String {
     }
 }
 
+// File paths are deliberately not printed in logs; retain actionable
+// numeric/flag parameters for other commands.
+fn command_description(args: &[&[u8]]) -> String {
+    let private = matches!(args.first().copied(), Some(b"loadfile" | b"sub-add"));
+    args.iter()
+        .enumerate()
+        .map(|(i, arg)| {
+            if private && i == 1 {
+                "<файл>".to_owned()
+            } else {
+                String::from_utf8_lossy(arg)
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .take(120)
+                    .collect()
+            }
+        })
+        .collect::<Vec<String>>()
+        .join(" ")
+}
+
 #[derive(Debug)]
 enum PlayerEvent {
-    CommandError {
+    CommandReply {
         request_id: u64,
         error: c_int,
     },
@@ -78,7 +100,7 @@ unsafe fn copy_event(event: *const ffi::MpvEvent) -> Option<PlayerEvent> {
         return None;
     }
     match (*event).id {
-        EVENT_COMMAND_REPLY if (*event).error < 0 => Some(PlayerEvent::CommandError {
+        EVENT_COMMAND_REPLY => Some(PlayerEvent::CommandReply {
             request_id: (*event).reply_userdata,
             error: (*event).error,
         }),
@@ -201,6 +223,8 @@ struct State {
     fullscreen: bool,
     closed: bool,
     seek_updating: bool,
+    seek_hold_until: Option<Instant>,
+    deferred_time: Option<Option<f64>>,
     volume_updating: bool,
     seek_handler: usize,
     volume_handler: usize,
@@ -210,8 +234,12 @@ struct State {
     current_file: Option<PathBuf>,
     pending: Option<PathBuf>,
     needs_frame: Box<AtomicBool>,
+    render_logged: bool,
+    gl_debug: bool,
+    gl_debug_last: Option<Instant>,
     timer: c_uint,
     request_id: u64,
+    pending_commands: HashMap<u64, String>,
     load_request_id: Option<u64>,
     events: mpsc::Receiver<PlayerEvent>,
     event_running: Arc<AtomicBool>,
@@ -311,6 +339,8 @@ impl State {
             fullscreen: false,
             closed: false,
             seek_updating: false,
+            seek_hold_until: None,
+            deferred_time: None,
             volume_updating: false,
             seek_handler: 0,
             volume_handler: 0,
@@ -320,8 +350,13 @@ impl State {
             current_file: None,
             pending: None,
             needs_frame: Box::new(AtomicBool::new(false)),
+            render_logged: false,
+            gl_debug: std::env::var_os("NEXORAPLAY_GL_DEBUG").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+            gl_debug_last: None,
             timer: 0,
             request_id: 0,
+            pending_commands: HashMap::new(),
             load_request_id: None,
             events,
             event_running,
@@ -338,6 +373,7 @@ impl State {
         if self.closed || self.mpv.is_null() {
             return None;
         }
+        let description = command_description(args);
         let args = match args
             .iter()
             .map(|v| CString::new(*v))
@@ -355,11 +391,19 @@ impl State {
         let result = (self.api.mpv.mpv_command_async)(self.mpv, self.request_id, pointers.as_ptr());
         if result < 0 {
             self.status(&format!(
-                "Ошибка команды воспроизведения: {}",
+                "Ошибка команды {description} (код {result}): {}",
                 self.api.error(result)
             ));
             None
         } else {
+            // Replies are consumed on the GTK thread. Bound diagnostic memory
+            // even if a broken engine never delivers replies.
+            if self.pending_commands.len() >= 1024 {
+                if let Some(oldest) = self.pending_commands.keys().min().copied() {
+                    self.pending_commands.remove(&oldest);
+                }
+            }
+            self.pending_commands.insert(self.request_id, description);
             Some(self.request_id)
         }
     }
@@ -377,6 +421,8 @@ impl State {
         }
         self.media_generation = self.media_generation.wrapping_add(1);
         self.media_loaded = false;
+        self.seek_hold_until = None;
+        self.deferred_time = None;
         self.clear_tracks();
         self.pending = Some(path);
         self.has_media = false;
@@ -492,6 +538,26 @@ impl State {
         let h = (self.api.gtk.gtk_widget_get_height)(self.area)
             .saturating_mul(scale)
             .max(1);
+        if !self.render_logged {
+            let get_version = ffi::gl_proc(null_mut(), c"glGetString".as_ptr());
+            let version = if get_version.is_null() {
+                "недоступна".into()
+            } else {
+                let get_version: unsafe extern "C" fn(c_uint) -> *const c_char =
+                    std::mem::transmute(get_version);
+                let text = get_version(0x1F02); // GL_VERSION
+                if text.is_null() {
+                    "недоступна".into()
+                } else {
+                    CStr::from_ptr(text).to_string_lossy().into_owned()
+                }
+            };
+            eprintln!("NexoraPlay: GTK GLArea: framebuffer={fbo}, размер={w}x{h}, GL={version}, декодирование hwdec=no");
+            if fbo == 0 {
+                eprintln!("NexoraPlay: предупреждение: GTK GLArea вернула framebuffer 0; проверьте графический драйвер.");
+            }
+            self.render_logged = true;
+        }
         let mut fbo = GlFbo {
             fbo,
             w,
@@ -514,6 +580,48 @@ impl State {
             },
         ];
         let result = (self.api.mpv.mpv_render_context_render)(self.render, params.as_mut_ptr());
+        // mpv may change the framebuffer binding; restore GTK's target.
+        let bind = ffi::gl_proc(null_mut(), c"glBindFramebuffer".as_ptr());
+        if !bind.is_null() {
+            let bind: unsafe extern "C" fn(c_uint, c_uint) = std::mem::transmute(bind);
+            bind(0x8D40, fbo.fbo as c_uint); // GL_FRAMEBUFFER
+        }
+        if self.gl_debug
+            && self.media_loaded
+            && self
+                .gl_debug_last
+                .map_or(true, |last| last.elapsed() >= Duration::from_secs(2))
+        {
+            self.gl_debug_last = Some(Instant::now());
+            let check = ffi::gl_proc(null_mut(), c"glCheckFramebufferStatus".as_ptr());
+            let read = ffi::gl_proc(null_mut(), c"glReadPixels".as_ptr());
+            if !check.is_null() && !read.is_null() && !bind.is_null() {
+                let check: unsafe extern "C" fn(c_uint) -> c_uint = std::mem::transmute(check);
+                let read: unsafe extern "C" fn(c_int, c_int, c_int, c_int, c_uint, c_uint, Ptr) =
+                    std::mem::transmute(read);
+                let mut pixel = [0u8; 4];
+                let status = check(0x8D40);
+                read(
+                    w / 2,
+                    h / 2,
+                    1,
+                    1,
+                    0x1908,
+                    0x1401,
+                    pixel.as_mut_ptr().cast(),
+                ); // RGBA, UNSIGNED_BYTE
+                eprintln!("NexoraPlay: GL диагностика: framebuffer={}; статус=0x{status:x}; центральный пиксель RGBA={pixel:?}; код render={result}", fbo.fbo);
+            } else {
+                eprintln!("NexoraPlay: GL диагностика: функции чтения framebuffer недоступны");
+            }
+        }
+        // GTK composites the GLArea texture from another context. Ensure mpv's
+        // writes have been submitted before GTK consumes it (no glFinish).
+        let flush = ffi::gl_proc(null_mut(), c"glFlush".as_ptr());
+        if !flush.is_null() {
+            let flush: unsafe extern "C" fn() = std::mem::transmute(flush);
+            flush();
+        }
         if result < 0 {
             self.status(&format!(
                 "Ошибка отображения видео: {}",
@@ -530,7 +638,14 @@ impl State {
                 break;
             };
             match event {
-                PlayerEvent::CommandError { request_id, error } => {
+                PlayerEvent::CommandReply { request_id, error } => {
+                    let description = self
+                        .pending_commands
+                        .remove(&request_id)
+                        .unwrap_or_else(|| format!("#{}", request_id));
+                    if error >= 0 {
+                        continue;
+                    }
                     if self.load_request_id == Some(request_id) {
                         self.load_request_id = None;
                         self.has_media = false;
@@ -542,7 +657,10 @@ impl State {
                             c"Воспроизвести".as_ptr(),
                         );
                     }
-                    self.status(&format!("Команда не выполнена: {}", self.api.error(error)))
+                    self.status(&format!(
+                        "Команда {description} не выполнена (код {error}): {}",
+                        self.api.error(error)
+                    ))
                 }
                 PlayerEvent::FileLoaded => {
                     self.load_request_id = None;
@@ -574,6 +692,15 @@ impl State {
                 }
                 PlayerEvent::Property { name, value } => self.property(name, value),
                 _ => (),
+            }
+        }
+        if self
+            .seek_hold_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.seek_hold_until = None;
+            if let Some(value) = self.deferred_time.take() {
+                self.property(PropertyName::TimePos, PropertyValue::Double(value));
             }
         }
         if !self.area.is_null() && self.needs_frame.swap(false, Ordering::AcqRel) {
@@ -652,6 +779,15 @@ impl State {
             }
             (PropertyName::TimePos, PropertyValue::Double(val)) => {
                 let pos = val.filter(|v| v.is_finite()).unwrap_or(0.0).max(0.0);
+                if self
+                    .seek_hold_until
+                    .is_some_and(|until| Instant::now() < until)
+                {
+                    self.deferred_time = Some(val);
+                    return;
+                }
+                self.seek_hold_until = None;
+                self.deferred_time = None;
                 (self.api.gtk.gtk_label_set_text)(self.elapsed, c(&time_text(pos)).as_ptr());
                 self.seek_updating = true;
                 (self.api.gtk.g_signal_handler_block)(self.seek, self.seek_handler);
@@ -883,8 +1019,12 @@ unsafe extern "C" fn on_mute(_: Ptr, data: Ptr) {
 }
 unsafe extern "C" fn on_seek(range: Ptr, data: Ptr) {
     let s = &mut *(data as *mut State);
-    if !s.seek_updating && s.duration > 0.0 {
-        let pos = (s.api.gtk.gtk_range_get_value)(range) / 1000.0 * s.duration;
+    if !s.seek_updating && s.has_media && s.duration > 0.0 {
+        let pos =
+            ((s.api.gtk.gtk_range_get_value)(range) / 1000.0 * s.duration).clamp(0.0, s.duration);
+        s.seek_hold_until = Some(Instant::now() + Duration::from_millis(700));
+        s.deferred_time = None;
+        (s.api.gtk.gtk_label_set_text)(s.elapsed, c(&time_text(pos)).as_ptr());
         s.command(&["seek", &format!("{pos:.3}"), "absolute+exact"]);
     }
 }
@@ -1039,11 +1179,14 @@ unsafe fn create_window(data: Ptr) {
             settings,
             c"gtk-application-prefer-dark-theme".as_ptr(),
             1 as c_int,
+            c"gtk-primary-button-warps-slider".as_ptr(),
+            1 as c_int,
             ptr::null::<c_char>(),
         );
     }
     s.window = (g.gtk_application_window_new)(s.app);
     (g.gtk_window_set_title)(s.window, c"NexoraPlay".as_ptr());
+    (g.gtk_window_set_icon_name)(s.window, c(APP_ID).as_ptr());
     (g.gtk_window_set_default_size)(s.window, 1050, 700);
     (g.gtk_widget_set_size_request)(s.window, 760, 420);
     s.api
@@ -1079,7 +1222,9 @@ unsafe fn create_window(data: Ptr) {
     (g.gtk_widget_set_hexpand)(s.area, 1);
     (g.gtk_widget_set_vexpand)(s.area, 1);
     (g.gtk_widget_set_size_request)(s.area, 320, 180);
-    (g.gtk_gl_area_set_auto_render)(s.area, 0);
+    // GTK4 may rotate the texture backing a snapshot. Redraw the last mpv
+    // frame on every snapshot, not only when a new video frame arrives.
+    (g.gtk_gl_area_set_auto_render)(s.area, 1);
     s.api
         .connect(s.area, "realize", on_realize as *const (), data);
     s.api
@@ -1267,6 +1412,23 @@ fn main() {
                 std::process::exit(1);
             }
         };
+        // libmpv parses numeric command arguments with the C locale. GTK's
+        // default initialization changes LC_ALL, including LC_NUMERIC.
+        // Configure all other categories from the user's environment first,
+        // before creating libmpv or any of its threads.
+        extern "C" {
+            fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+        }
+        const LC_NUMERIC: c_int = 1;
+        const LC_ALL: c_int = 6; // Linux libc
+        (api.gtk.gtk_disable_setlocale)();
+        if setlocale(LC_ALL, c"".as_ptr()).is_null() {
+            eprintln!("NexoraPlay: системная локаль недоступна; используется локаль по умолчанию");
+        }
+        if setlocale(LC_NUMERIC, c"C".as_ptr()).is_null() {
+            startup_error("Не удалось установить числовую локаль C, необходимую libmpv.");
+            std::process::exit(1);
+        }
         let mut state = match State::create(api) {
             Ok(state) => state,
             Err(error) => {
@@ -1310,6 +1472,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn command_logs_include_arguments_but_redact_paths() {
+        assert_eq!(
+            command_description(&[b"seek", b"45.000", b"absolute+exact"]),
+            "seek 45.000 absolute+exact"
+        );
+        assert_eq!(
+            command_description(&[b"loadfile", b"/private/movie.mkv", b"replace"]),
+            "loadfile <файл> replace"
+        );
+        assert_eq!(
+            command_description(&[b"sub-add", b"/private/sub.srt", b"select"]),
+            "sub-add <файл> select"
+        );
+    }
     #[test]
     fn time_display() {
         assert_eq!(time_text(0.0), "0:00");
