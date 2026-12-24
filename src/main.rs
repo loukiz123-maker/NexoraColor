@@ -1,32 +1,254 @@
 mod gtk;
 use gtk::{Gtk, Ptr};
 use nexoracolor::{
+    autocolor::{self, AutoMode},
+    grade::{self, Grade},
+    history::{History, Snapshot},
     library::{self, Entry},
     lut::Lut,
-    png, Adjustments, Image,
+    nexora::{self, Effect},
+    png,
+    preset::{LutRef, Preset},
+    Image,
 };
 use std::ffi::{c_char, c_int, CStr, CString, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{self, null_mut};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 const APP_ID: &str = "io.github.loukiz123_maker.NexoraColor";
+const PREVIEW_LIMIT: u32 = 1100;
+/// Debounce before the preview is recomputed (milliseconds).
+const PREVIEW_IDLE_MS: u64 = 100;
+/// Strength of every automatic suggestion; the mode already limits the result.
+const AUTO_STRENGTH: f32 = 1.0;
+/// Slider index of the LUT mix; every other slider maps onto a [`Grade`] field.
+const LUT_MIX_FIELD: usize = 13;
+
 fn c(s: &str) -> CString {
-    CString::new(s.replace('\0', "�")).unwrap()
+    CString::new(s.replace('\0', "")).unwrap()
 }
+
+/// One manual control: a slider plus a numeric field, both in the same units.
+struct FieldSpec {
+    label: &'static str,
+    min: f64,
+    max: f64,
+    neutral: f64,
+    step: f64,
+    /// Slider units per grade unit (`100` shows hundredths).
+    scale: f64,
+    digits: u32,
+}
+
+const FIELDS: [FieldSpec; 14] = [
+    FieldSpec {
+        label: "Яркость",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Экспозиция",
+        min: -3.0,
+        max: 3.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Контраст",
+        min: 0.0,
+        max: 3.0,
+        neutral: 1.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Насыщенность",
+        min: 0.0,
+        max: 3.0,
+        neutral: 1.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Вибрация",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Температура",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Тинт",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Тени",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Средние тона",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Света",
+        min: -1.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Уровни: чёрное",
+        min: 0.0,
+        max: 1.0,
+        neutral: 0.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Уровни: белое",
+        min: 0.0,
+        max: 1.0,
+        neutral: 1.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Уровни: гамма",
+        min: 0.1,
+        max: 4.0,
+        neutral: 1.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+    FieldSpec {
+        label: "Сила LUT",
+        min: 0.0,
+        max: 1.0,
+        neutral: 1.0,
+        step: 0.01,
+        scale: 100.0,
+        digits: 0,
+    },
+];
+
+fn field_value(source: &Grade, index: usize) -> f32 {
+    match index {
+        0 => source.brightness,
+        1 => source.exposure,
+        2 => source.contrast,
+        3 => source.saturation,
+        4 => source.vibrance,
+        5 => source.temperature,
+        6 => source.tint,
+        7 => source.shadows,
+        8 => source.midtones,
+        9 => source.highlights,
+        10 => source.levels.black_in,
+        11 => source.levels.white_in,
+        12 => source.levels.gamma,
+        _ => 0.0,
+    }
+}
+
+fn set_field(target: &mut Grade, index: usize, value: f32) {
+    match index {
+        0 => target.brightness = value,
+        1 => target.exposure = value,
+        2 => target.contrast = value,
+        3 => target.saturation = value,
+        4 => target.vibrance = value,
+        5 => target.temperature = value,
+        6 => target.tint = value,
+        7 => target.shadows = value,
+        8 => target.midtones = value,
+        9 => target.highlights = value,
+        10 => target.levels.black_in = value,
+        11 => target.levels.white_in = value,
+        12 => target.levels.gamma = value,
+        _ => {}
+    }
+}
+
+fn format_ui_value(spec: &FieldSpec, value: f64) -> String {
+    format!("{:.*}", spec.digits as usize, value)
+}
+
+fn describe_grade(source: &Grade) -> String {
+    format!(
+        "контраст {:.2}, насыщенность {:.2}, экспозиция {:.2}, темп. {:.2}, тинт {:.2}",
+        source.contrast, source.saturation, source.exposure, source.temperature, source.tint
+    )
+}
+
 #[derive(Clone, Copy)]
 enum Dialog {
     Image,
     Lut,
     Save,
+    PresetSave,
+    PresetLoad,
+    Studio,
 }
+
+struct LoadedPreset {
+    preset: Preset,
+    warnings: Vec<String>,
+    migrated_from: Option<u32>,
+    lut: Option<Arc<Lut>>,
+    lut_error: Option<String>,
+}
+
 enum Work {
     Loaded(Result<(PathBuf, Image), String>),
-    Preview(u64, Image),
+    Preview(u64, Result<Image, String>),
     Saved(Result<PathBuf, String>),
+    Auto(AutoMode, Result<autocolor::Suggestion, String>),
+    PresetSaved(Result<PathBuf, String>),
+    PresetLoaded(Box<Result<LoadedPreset, String>>),
+    StudioSaved(Result<(PathBuf, String), String>),
 }
+
 struct State {
     g: Gtk,
     app: Ptr,
@@ -35,15 +257,21 @@ struct State {
     before: Ptr,
     after: Ptr,
     title: Ptr,
-    brightness: Ptr,
-    contrast: Ptr,
-    saturation: Ptr,
-    intensity: Ptr,
+    scales: [Ptr; 14],
+    fields: [Ptr; 14],
     search: Ptr,
     combo: Ptr,
     combo_handler: usize,
     favorite: Ptr,
     save_button: Ptr,
+    undo_button: Ptr,
+    redo_button: Ptr,
+    compare_button: Ptr,
+    reset_button: Ptr,
+    studio_button: Ptr,
+    preset_save_button: Ptr,
+    preset_load_button: Ptr,
+    auto_buttons: [Ptr; 3],
     dialog: Ptr,
     dialog_kind: Option<Dialog>,
     timer: u32,
@@ -53,19 +281,30 @@ struct State {
     visible: Vec<usize>,
     selected: Option<usize>,
     lut: Option<Arc<Lut>>,
+    lut_path: Option<PathBuf>,
+    lut_mix: f32,
     source: Option<Arc<Image>>,
     preview: Option<Arc<Image>>,
     source_path: Option<PathBuf>,
-    adjustments: Adjustments,
+    grade: Grade,
+    history: History,
+    effect: Effect,
+    effect_intensity: f32,
+    compare_original: bool,
     generation: u64,
     dirty: bool,
+    pending_history: Option<String>,
     last_change: Instant,
     working: bool,
     loading: bool,
     saving: bool,
+    auto_working: bool,
+    writing: bool,
+    syncing: bool,
     tx: mpsc::Sender<Work>,
     rx: mpsc::Receiver<Work>,
 }
+
 impl State {
     unsafe fn status(&self, s: &str) {
         eprintln!("NexoraColor: {s}");
@@ -73,6 +312,7 @@ impl State {
             (self.g.gtk_label_set_text)(self.status, c(s).as_ptr());
         }
     }
+
     unsafe fn picture(&self, widget: Ptr, image: &Image) {
         let bytes = (self.g.g_bytes_new)(image.rgba.as_ptr().cast(), image.rgba.len());
         if bytes.is_null() {
@@ -95,6 +335,136 @@ impl State {
         (self.g.gtk_picture_set_paintable)(widget, texture);
         (self.g.g_object_unref)(texture);
     }
+
+    fn snapshot(&self, label: &str) -> Snapshot {
+        Snapshot {
+            label: label.to_owned(),
+            grade: self.grade,
+            lut: self.lut.clone(),
+            lut_path: self.lut_path.clone(),
+            lut_mix: self.lut_mix,
+        }
+    }
+
+    /// Marks the preview as outdated without creating an undo step.
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.dirty = true;
+        self.last_change = Instant::now();
+    }
+
+    /// Marks the preview as outdated and schedules one undo step with `label`.
+    fn mark_dirty(&mut self, label: &str) {
+        self.invalidate();
+        self.pending_history = Some(label.to_owned());
+    }
+
+    unsafe fn flush_history(&mut self) {
+        if let Some(label) = self.pending_history.take() {
+            let snapshot = self.snapshot(&label);
+            self.history.push(snapshot);
+            self.update_history_buttons();
+        }
+    }
+
+    unsafe fn update_history_buttons(&self) {
+        if self.undo_button.is_null() || self.redo_button.is_null() {
+            return;
+        }
+        (self.g.gtk_widget_set_sensitive)(
+            self.undo_button,
+            self.history.can_undo() as c_int,
+        );
+        (self.g.gtk_widget_set_sensitive)(
+            self.redo_button,
+            self.history.can_redo() as c_int,
+        );
+        (self.g.gtk_widget_set_sensitive)(
+            self.compare_button,
+            self.source.is_some() as c_int,
+        );
+        (self.g.gtk_widget_set_sensitive)(
+            self.studio_button,
+            self.source.is_some() as c_int,
+        );
+        (self.g.gtk_widget_set_sensitive)(
+            self.preset_save_button,
+            self.source.is_some() as c_int,
+        );
+    }
+
+    fn ui_value(&self, index: usize) -> f64 {
+        let raw = if index == LUT_MIX_FIELD {
+            self.lut_mix
+        } else {
+            field_value(&self.grade, index)
+        };
+        f64::from(raw) * FIELDS[index].scale
+    }
+
+    unsafe fn set_field_text(&self, index: usize, value: f64) {
+        let entry = self.fields[index];
+        if entry.is_null() {
+            return;
+        }
+        let text = format_ui_value(&FIELDS[index], value);
+        (self.g.gtk_editable_set_text)(entry, c(&text).as_ptr());
+    }
+
+    /// Pushes the model into every slider and numeric field (guarded against feedback).
+    unsafe fn sync_controls(&mut self) {
+        self.syncing = true;
+        for index in 0..FIELDS.len() {
+            let value = self.ui_value(index);
+            let scale = self.scales[index];
+            if !scale.is_null() {
+                (self.g.gtk_range_set_value)(scale, value);
+            }
+            self.set_field_text(index, value);
+        }
+        self.syncing = false;
+    }
+
+    /// Reads every slider back into the model.
+    unsafe fn read_controls(&mut self) {
+        let mut grade = self.grade;
+        for index in 0..FIELDS.len() {
+            let scale = self.scales[index];
+            if scale.is_null() {
+                continue;
+            }
+            let raw = (self.g.gtk_range_get_value)(scale) / FIELDS[index].scale;
+            let value = raw as f32;
+            if index == LUT_MIX_FIELD {
+                self.lut_mix = grade::clamp_finite(value, 0.0, 1.0, 1.0);
+            } else {
+                set_field(&mut grade, index, value);
+            }
+        }
+        self.grade = grade.sanitized();
+        self.mark_dirty("Ручная настройка");
+        self.syncing = true;
+        for index in 0..FIELDS.len() {
+            self.set_field_text(index, self.ui_value(index));
+        }
+        self.syncing = false;
+    }
+
+    unsafe fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        self.grade = snapshot.grade;
+        self.lut = snapshot.lut;
+        self.lut_path = snapshot.lut_path;
+        self.lut_mix = snapshot.lut_mix;
+        self.selected = self
+            .lut_path
+            .as_ref()
+            .and_then(|path| self.entries.iter().position(|entry| &entry.path == path));
+        self.sync_controls();
+        self.refresh_library();
+        self.invalidate();
+        self.update_history_buttons();
+    }
+
     unsafe fn open_image(&mut self, path: PathBuf) {
         if self.loading {
             self.status("Дождитесь открытия изображения.");
@@ -108,6 +478,7 @@ impl State {
             let _ = tx.send(Work::Loaded(result));
         });
     }
+
     unsafe fn start_save(&mut self, path: PathBuf) {
         if self.saving {
             self.status("Сохранение уже выполняется.");
@@ -127,20 +498,192 @@ impl State {
         self.saving = true;
         (self.g.gtk_widget_set_sensitive)(self.save_button, 0);
         self.status("Сохранение PNG в отдельный файл…");
-        let a = self.adjustments;
+        let grade = self.grade;
         let lut = self.lut.clone();
+        let mix = self.lut_mix;
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let out = image.adjusted(a, lut.as_deref());
-            let result = png::save_new(&path, &out).map(|_| path);
+            let result = match image.graded(&grade, lut.as_deref(), mix) {
+                Ok(rendered) => png::save_new(&path, &rendered).map(|()| path),
+                Err(error) => Err(error),
+            };
             let _ = tx.send(Work::Saved(result));
         });
     }
-    fn mark_dirty(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.dirty = true;
-        self.last_change = Instant::now();
+
+    unsafe fn start_auto(&mut self, mode: AutoMode) {
+        if self.auto_working {
+            self.status("Автоцвет уже считается.");
+            return;
+        }
+        let sample = self.preview.clone().or_else(|| self.source.clone());
+        let Some(image) = sample else {
+            self.status("Сначала откройте PNG.");
+            return;
+        };
+        self.auto_working = true;
+        for button in self.auto_buttons {
+            if !button.is_null() {
+                (self.g.gtk_widget_set_sensitive)(button, 0);
+            }
+        }
+        self.status(&format!("{}…", mode.label()));
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = autocolor::auto_grade(&image, mode, AUTO_STRENGTH);
+            let _ = tx.send(Work::Auto(mode, result));
+        });
     }
+
+    fn current_preset(&self, path: &Path) -> Preset {
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "preset".to_owned());
+        let mut preset = Preset::new(&name, &self.grade);
+        preset.lut = self.lut_path.as_ref().and_then(|lut_path| {
+            self.lut
+                .as_ref()
+                .map(|lut| LutRef::from_lut(lut_path, lut))
+        });
+        preset.lut_mix = self.lut_mix;
+        preset.effect = self.effect;
+        preset.effect_intensity = self.effect_intensity;
+        preset
+    }
+
+    unsafe fn start_preset_save(&mut self, path: PathBuf) {
+        if self.writing {
+            self.status("Запись файла уже выполняется.");
+            return;
+        }
+        let preset = self.current_preset(&path);
+        self.writing = true;
+        (self.g.gtk_widget_set_sensitive)(self.preset_save_button, 0);
+        self.status("Сохранение пресета…");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = Preset::save_new(&path, &preset).map(|()| path);
+            let _ = tx.send(Work::PresetSaved(result));
+        });
+    }
+
+    unsafe fn start_preset_load(&mut self, path: PathBuf) {
+        if self.writing {
+            self.status("Запись файла уже выполняется.");
+            return;
+        }
+        self.writing = true;
+        (self.g.gtk_widget_set_sensitive)(self.preset_load_button, 0);
+        self.status("Загрузка пресета…");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = (|| -> Result<LoadedPreset, String> {
+                let loaded = Preset::load(&path)?;
+                let (lut, lut_error) = match &loaded.preset.lut {
+                    Some(reference) => match Lut::from_file(&reference.path) {
+                        Ok(lut) => (Some(Arc::new(lut)), None),
+                        Err(error) => (
+                            None,
+                            Some(format!(
+                                "LUT из пресета не загружен ({}): {error}",
+                                reference.path.display()
+                            )),
+                        ),
+                    },
+                    None => (None, None),
+                };
+                Ok(LoadedPreset {
+                    preset: loaded.preset,
+                    warnings: loaded.warnings,
+                    migrated_from: loaded.migrated_from,
+                    lut,
+                    lut_error,
+                })
+            })();
+            let _ = tx.send(Work::PresetLoaded(Box::new(result)));
+        });
+    }
+
+    unsafe fn start_studio_export(&mut self, path: PathBuf) {
+        if self.writing {
+            self.status("Запись файла уже выполняется.");
+            return;
+        }
+        let grade = self.grade;
+        let effect = self.effect;
+        let intensity = self.effect_intensity;
+        let name = path
+            .file_stem()
+            .map(|stem| stem.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "NexoraStudio".to_owned());
+        self.writing = true;
+        (self.g.gtk_widget_set_sensitive)(self.studio_button, 0);
+        self.status("Подготовка файла для NexoraStudio…");
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let result = nexora::save_new(&path, &grade, effect, intensity, &name);
+            let _ = tx.send(Work::StudioSaved(result));
+        });
+    }
+
+    unsafe fn apply_auto(&mut self, mode: AutoMode, suggestion: &autocolor::Suggestion) {
+        self.grade = suggestion.grade;
+        self.mark_dirty(mode.label());
+        self.sync_controls();
+        let mut text = format!("{}: {}.", mode.label(), describe_grade(&self.grade));
+        if let Some(note) = suggestion.notes.first() {
+            text.push(' ');
+            text.push_str(note);
+        }
+        if suggestion.notes.len() > 1 {
+            text.push_str(&format!(" (ещё замечаний: {})", suggestion.notes.len() - 1));
+        }
+        self.status(&text);
+    }
+
+    unsafe fn apply_loaded_preset(&mut self, loaded: &LoadedPreset) {
+        self.grade = loaded.preset.grade;
+        self.lut = loaded.lut.clone();
+        self.lut_path = if loaded.lut.is_some() {
+            loaded
+                .preset
+                .lut
+                .as_ref()
+                .map(|reference| reference.path.clone())
+        } else {
+            None
+        };
+        self.lut_mix = loaded.preset.lut_mix;
+        self.effect = loaded.preset.effect;
+        self.effect_intensity = loaded.preset.effect_intensity;
+        self.selected = self
+            .lut_path
+            .as_ref()
+            .and_then(|path| self.entries.iter().position(|entry| &entry.path == path));
+        self.sync_controls();
+        self.refresh_library();
+        self.mark_dirty("Загрузка пресета");
+        let mut text = format!("Пресет «{}» загружен.", loaded.preset.name);
+        if let Some(version) = loaded.migrated_from {
+            text.push_str(&format!(
+                " Файл старого формата мигрирован (исходная версия {version})."
+            ));
+        }
+        if let Some(error) = &loaded.lut_error {
+            text.push(' ');
+            text.push_str(error);
+        }
+        if !loaded.warnings.is_empty() {
+            text.push_str(&format!(
+                " Замечаний: {} (первое: {}).",
+                loaded.warnings.len(),
+                loaded.warnings[0]
+            ));
+        }
+        self.status(&text);
+    }
+
     unsafe fn poll(&mut self) {
         for _ in 0..16 {
             let Ok(work) = self.rx.try_recv() else { break };
@@ -149,30 +692,57 @@ impl State {
                     self.loading = false;
                     match result {
                         Ok((path, image)) => {
-                            let preview = Arc::new(image.preview(1100));
+                            let preview = Arc::new(image.preview(PREVIEW_LIMIT));
                             self.source = Some(Arc::new(image));
                             self.preview = Some(preview.clone());
                             self.source_path = Some(path.clone());
                             self.picture(self.before, &preview);
                             self.picture(self.after, &preview);
+                            self.compare_original = false;
+                            if !self.compare_button.is_null() {
+                                (self.g.gtk_button_set_label)(
+                                    self.compare_button,
+                                    c("До/После").as_ptr(),
+                                );
+                            }
                             (self.g.gtk_widget_set_sensitive)(self.save_button, 1);
                             let name = path
                                 .file_name()
                                 .unwrap_or(path.as_os_str())
                                 .to_string_lossy();
                             (self.g.gtk_label_set_text)(self.title, c(&name).as_ptr());
-                            self.mark_dirty();
-                            self.status("PNG открыт. Слева — оригинал; справа — обработка.");
+                            let opened = self.snapshot("открытие");
+                            self.history.reset(opened);
+                            self.pending_history = None;
+                            self.invalidate();
+                            self.update_history_buttons();
+                            self.status(
+                                "PNG открыт. Слева — оригинал; справа — обработка. Автоцвет и пресеты доступны.",
+                            );
                         }
                         Err(e) => self.status(&e),
                     }
                 }
-                Work::Preview(gen, image) => {
+                Work::Preview(gen, result) => {
                     self.working = false;
                     if gen == self.generation {
-                        self.picture(self.after, &image);
                         self.dirty = false;
-                        self.status("Предпросмотр обновлён.");
+                        match result {
+                            Ok(image) => {
+                                self.picture(self.after, &image);
+                                if self.compare_original {
+                                    if let Some(original) = self.preview.clone() {
+                                        self.picture(self.after, &original);
+                                    }
+                                }
+                                self.flush_history();
+                                self.status("Предпросмотр обновлён.");
+                            }
+                            Err(e) => {
+                                self.status(&e);
+                                self.flush_history();
+                            }
+                        }
                     }
                 }
                 Work::Saved(result) => {
@@ -188,22 +758,78 @@ impl State {
                         Err(e) => self.status(&e),
                     }
                 }
+                Work::Auto(mode, result) => {
+                    self.auto_working = false;
+                    for button in self.auto_buttons {
+                        if !button.is_null() {
+                            (self.g.gtk_widget_set_sensitive)(button, 1);
+                        }
+                    }
+                    match result {
+                        Ok(suggestion) => self.apply_auto(mode, &suggestion),
+                        Err(e) => self.status(&format!("{}: {e}", mode.label())),
+                    }
+                }
+                Work::PresetSaved(result) => {
+                    self.writing = false;
+                    (self.g.gtk_widget_set_sensitive)(
+                        self.preset_save_button,
+                        self.source.is_some() as c_int,
+                    );
+                    match result {
+                        Ok(path) => self.status(&format!(
+                            "Пресет сохранён: {}. Существующие файлы не перезаписываются.",
+                            path.display()
+                        )),
+                        Err(e) => self.status(&e),
+                    }
+                }
+                Work::PresetLoaded(result) => {
+                    self.writing = false;
+                    (self.g.gtk_widget_set_sensitive)(self.preset_load_button, 1);
+                    match *result {
+                        Ok(loaded) => self.apply_loaded_preset(&loaded),
+                        Err(e) => self.status(&format!("Пресет не загружен: {e}")),
+                    }
+                }
+                Work::StudioSaved(result) => {
+                    self.writing = false;
+                    (self.g.gtk_widget_set_sensitive)(
+                        self.studio_button,
+                        self.source.is_some() as c_int,
+                    );
+                    match result {
+                        Ok((path, summary)) => {
+                            eprintln!("NexoraColor: {summary}");
+                            self.status(&format!(
+                                "Передано в NexoraStudio: {}. Поля клипа и строка FFmpeg записаны в файл; полная копия грейда тоже.",
+                                path.display()
+                            ));
+                        }
+                        Err(e) => self.status(&e),
+                    }
+                }
             }
         }
-        if self.dirty && !self.working && self.last_change.elapsed() >= Duration::from_millis(100) {
+        if self.dirty && !self.working && self.last_change.elapsed() >= Duration::from_millis(PREVIEW_IDLE_MS)
+        {
             if let Some(image) = self.preview.clone() {
                 let tx = self.tx.clone();
                 let lut = self.lut.clone();
-                let a = self.adjustments;
+                let grade = self.grade;
+                let mix = self.lut_mix;
                 let generation = self.generation;
                 self.working = true;
                 std::thread::spawn(move || {
-                    let result = image.adjusted(a, lut.as_deref());
+                    let result = image.graded(&grade, lut.as_deref(), mix);
                     let _ = tx.send(Work::Preview(generation, result));
                 });
+            } else {
+                self.dirty = false;
             }
         }
     }
+
     unsafe fn refresh_library(&mut self) {
         let q = (self.g.gtk_editable_get_text)(self.search);
         let query = if q.is_null() {
@@ -246,6 +872,7 @@ impl State {
         (self.g.g_signal_handler_unblock)(self.combo, self.combo_handler);
         self.update_favorite();
     }
+
     unsafe fn update_favorite(&self) {
         let selected = self.selected.and_then(|i| self.entries.get(i));
         (self.g.gtk_widget_set_sensitive)(self.favorite, selected.is_some() as c_int);
@@ -259,6 +886,7 @@ impl State {
             .as_ptr(),
         );
     }
+
     unsafe fn save_library(&self) -> bool {
         match &self.config {
             Some(p) => match library::save(p, &self.entries) {
@@ -274,6 +902,7 @@ impl State {
             }
         }
     }
+
     unsafe fn import_lut(&mut self, path: PathBuf) {
         if !path
             .extension()
@@ -304,20 +933,22 @@ impl State {
                 return;
             }
             self.entries.push(Entry {
-                path,
+                path: path.clone(),
                 favorite: false,
             });
             self.entries.len() - 1
         };
         self.selected = Some(index);
         self.lut = Some(Arc::new(lut));
+        self.lut_path = Some(path);
         self.refresh_library();
-        self.mark_dirty();
+        self.mark_dirty("Импорт LUT");
         if self.save_library() {
             self.status("LUT проверен и добавлен в список. Исходный файл сохранён на месте.");
         }
     }
 }
+
 unsafe extern "C" fn on_timer(data: Ptr) -> c_int {
     let s = &mut *(data as *mut State);
     if s.closed {
@@ -326,13 +957,14 @@ unsafe extern "C" fn on_timer(data: Ptr) -> c_int {
     s.poll();
     1
 }
+
 unsafe extern "C" fn on_close(_: Ptr, data: Ptr) -> c_int {
-    if (*(data as *mut State)).saving {
-        (*(data as *mut State)).status("Дождитесь завершения сохранения PNG.");
+    let s = &mut *(data as *mut State);
+    if s.saving || s.writing {
+        s.status("Дождитесь завершения записи файла.");
         return 1;
     }
     let (dialog, destroy, unref) = {
-        let s = &mut *(data as *mut State);
         s.closed = true;
         if s.timer != 0 {
             (s.g.g_source_remove)(s.timer);
@@ -347,20 +979,34 @@ unsafe extern "C" fn on_close(_: Ptr, data: Ptr) -> c_int {
     }
     0
 }
+
 unsafe fn show_dialog(data: Ptr, kind: Dialog) {
     let (dialog, show) = {
         let s = &mut *(data as *mut State);
         if !s.dialog.is_null() || s.closed {
             return;
         }
-        if matches!(kind, Dialog::Save) && s.source.is_none() {
+        if matches!(kind, Dialog::Save | Dialog::Studio) && s.source.is_none() {
             s.status("Сначала откройте PNG.");
             return;
         }
-        let (title, action, accept) = match kind {
-            Dialog::Image => ("Открыть изображение PNG", 0, "Открыть"),
-            Dialog::Lut => ("Импортировать LUT .cube", 0, "Импортировать"),
-            Dialog::Save => ("Сохранить новый PNG", 1, "Сохранить"),
+        let (title, action, accept, suggested) = match kind {
+            Dialog::Image => ("Открыть изображение PNG", 0, "Открыть", ""),
+            Dialog::Lut => ("Импортировать LUT .cube", 0, "Импортировать", ""),
+            Dialog::Save => ("Сохранить новый PNG", 1, "Сохранить", "nexoracolor-result.png"),
+            Dialog::PresetSave => (
+                "Сохранить пресет цвета",
+                1,
+                "Сохранить",
+                "nexoracolor-preset.json",
+            ),
+            Dialog::PresetLoad => ("Загрузить пресет цвета", 0, "Загрузить", ""),
+            Dialog::Studio => (
+                "Передать в NexoraStudio",
+                1,
+                "Записать",
+                "nexoracolor-studio-grade.json",
+            ),
         };
         let d = (s.g.gtk_file_chooser_native_new)(
             c(title).as_ptr(),
@@ -373,8 +1019,8 @@ unsafe fn show_dialog(data: Ptr, kind: Dialog) {
             s.status("Не удалось открыть диалог выбора файла.");
             return;
         }
-        if matches!(kind, Dialog::Save) {
-            (s.g.gtk_file_chooser_set_current_name)(d, c"nexoracolor-result.png".as_ptr());
+        if !suggested.is_empty() {
+            (s.g.gtk_file_chooser_set_current_name)(d, c(suggested).as_ptr());
         }
         s.dialog = d;
         s.dialog_kind = Some(kind);
@@ -383,6 +1029,7 @@ unsafe fn show_dialog(data: Ptr, kind: Dialog) {
     };
     show(dialog);
 }
+
 unsafe extern "C" fn on_dialog(d: Ptr, response: c_int, data: Ptr) {
     let s = &mut *(data as *mut State);
     if s.dialog != d {
@@ -403,7 +1050,10 @@ unsafe extern "C" fn on_dialog(d: Ptr, response: c_int, data: Ptr) {
                     Some(Dialog::Image) => s.open_image(p),
                     Some(Dialog::Lut) => s.import_lut(p),
                     Some(Dialog::Save) => s.start_save(p),
-                    None => {}
+                    Some(Dialog::PresetSave) => s.start_preset_save(p),
+                    Some(Dialog::PresetLoad) => s.start_preset_load(p),
+                    Some(Dialog::Studio) => s.start_studio_export(p),
+                    None => s.status("Диалог закрыт без действия."),
                 }
             }
             (s.g.g_object_unref)(f);
@@ -412,6 +1062,7 @@ unsafe extern "C" fn on_dialog(d: Ptr, response: c_int, data: Ptr) {
     (s.g.gtk_native_dialog_destroy)(d);
     (s.g.g_object_unref)(d);
 }
+
 unsafe extern "C" fn on_open(_: Ptr, data: Ptr) {
     show_dialog(data, Dialog::Image)
 }
@@ -421,27 +1072,145 @@ unsafe extern "C" fn on_import(_: Ptr, data: Ptr) {
 unsafe extern "C" fn on_save(_: Ptr, data: Ptr) {
     show_dialog(data, Dialog::Save)
 }
+unsafe extern "C" fn on_preset_save(_: Ptr, data: Ptr) {
+    show_dialog(data, Dialog::PresetSave)
+}
+unsafe extern "C" fn on_preset_load(_: Ptr, data: Ptr) {
+    show_dialog(data, Dialog::PresetLoad)
+}
+unsafe extern "C" fn on_studio(_: Ptr, data: Ptr) {
+    show_dialog(data, Dialog::Studio)
+}
+
+unsafe extern "C" fn on_auto_neutral(_: Ptr, data: Ptr) {
+    (*(data as *mut State)).start_auto(AutoMode::NeutralBalance)
+}
+unsafe extern "C" fn on_auto_cinema(_: Ptr, data: Ptr) {
+    (*(data as *mut State)).start_auto(AutoMode::CinemaSoft)
+}
+unsafe extern "C" fn on_auto_high(_: Ptr, data: Ptr) {
+    (*(data as *mut State)).start_auto(AutoMode::HighContrast)
+}
+
+unsafe extern "C" fn on_reset(_: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    s.grade = Grade::neutral();
+    s.lut_mix = 1.0;
+    s.effect = Effect::None;
+    s.effect_intensity = 1.0;
+    s.compare_original = false;
+    if !s.compare_button.is_null() {
+        (s.g.gtk_button_set_label)(s.compare_button, c("До/После").as_ptr());
+    }
+    s.sync_controls();
+    s.mark_dirty("Сброс");
+    s.status("Настройки цвета сброшены к нейтральным. Отменить можно кнопкой «Отменить».");
+}
+
+unsafe extern "C" fn on_undo(_: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    match s.history.undo() {
+        Some(snapshot) => {
+            let label = snapshot.label.clone();
+            s.apply_snapshot(snapshot);
+            s.status(&format!("Отменено: {label}."));
+        }
+        None => s.status("Отменять нечего."),
+    }
+}
+
+unsafe extern "C" fn on_redo(_: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    match s.history.redo() {
+        Some(snapshot) => {
+            let label = snapshot.label.clone();
+            s.apply_snapshot(snapshot);
+            s.status(&format!("Повторено: {label}."));
+        }
+        None => s.status("Повторять нечего."),
+    }
+}
+
+unsafe extern "C" fn on_compare(_: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    if s.preview.is_none() {
+        s.status("Сначала откройте PNG.");
+        return;
+    }
+    s.compare_original = !s.compare_original;
+    if s.compare_original {
+        if let Some(original) = s.preview.clone() {
+            s.picture(s.after, &original);
+        }
+        (s.g.gtk_button_set_label)(s.compare_button, c("Показать обработку").as_ptr());
+        s.status("Справа показан исходник. Нажмите ещё раз, чтобы вернуть обработку.");
+    } else {
+        (s.g.gtk_button_set_label)(s.compare_button, c("До/После").as_ptr());
+        s.invalidate();
+        s.status("Справа снова обработка.");
+    }
+}
+
 unsafe extern "C" fn on_adjust(_: Ptr, data: Ptr) {
     let s = &mut *(data as *mut State);
-    s.adjustments = Adjustments {
-        brightness: (s.g.gtk_range_get_value)(s.brightness) as f32 / 100.,
-        contrast: (s.g.gtk_range_get_value)(s.contrast) as f32 / 100.,
-        saturation: (s.g.gtk_range_get_value)(s.saturation) as f32 / 100.,
-        intensity: (s.g.gtk_range_get_value)(s.intensity) as f32 / 100.,
-    };
-    s.mark_dirty();
+    if s.syncing {
+        return;
+    }
+    s.read_controls();
 }
+
+unsafe extern "C" fn on_field_activate(entry: Ptr, data: Ptr) {
+    let s = &mut *(data as *mut State);
+    let Some(index) = (0..FIELDS.len()).find(|index| s.fields[*index] == entry) else {
+        s.status("Неизвестное поле ввода.");
+        return;
+    };
+    let raw = (s.g.gtk_editable_get_text)(entry);
+    let text = if raw.is_null() {
+        String::new()
+    } else {
+        CStr::from_ptr(raw).to_string_lossy().into_owned()
+    };
+    let spec = &FIELDS[index];
+    let parsed = text.trim().replace(',', ".").parse::<f64>();
+    match parsed {
+        Ok(value) if value.is_finite() => {
+            let low = spec.min * spec.scale;
+            let high = spec.max * spec.scale;
+            let clamped = value.clamp(low, high);
+            if (clamped - value).abs() > 1e-9 {
+                s.status(&format!(
+                    "«{}» ограничено диапазоном {low}…{high}.",
+                    spec.label
+                ));
+            }
+            s.syncing = true;
+            (s.g.gtk_range_set_value)(s.scales[index], clamped);
+            s.syncing = false;
+            s.read_controls();
+            s.set_field_text(index, clamped);
+        }
+        _ => {
+            s.status("Введите число, например -35 или 1.25.");
+            let current = s.ui_value(index);
+            s.set_field_text(index, current);
+        }
+    }
+}
+
 unsafe extern "C" fn on_search(_: Ptr, data: Ptr) {
     (*(data as *mut State)).refresh_library();
 }
+
 unsafe extern "C" fn on_combo(combo: Ptr, data: Ptr) {
     let s = &mut *(data as *mut State);
     let active = (s.g.gtk_combo_box_get_active)(combo);
     if active == 0 {
         s.selected = None;
         s.lut = None;
+        s.lut_path = None;
         s.update_favorite();
-        s.mark_dirty();
+        s.mark_dirty("Без LUT");
         return;
     }
     if active < 1 {
@@ -450,12 +1219,14 @@ unsafe extern "C" fn on_combo(combo: Ptr, data: Ptr) {
     let Some(i) = s.visible.get((active - 1) as usize).copied() else {
         return;
     };
-    match Lut::from_file(&s.entries[i].path) {
+    let path = s.entries[i].path.clone();
+    match Lut::from_file(&path) {
         Ok(lut) => {
             s.selected = Some(i);
             s.lut = Some(Arc::new(lut));
+            s.lut_path = Some(path);
             s.update_favorite();
-            s.mark_dirty();
+            s.mark_dirty("Выбор LUT");
             s.status("LUT выбран.");
         }
         Err(e) => {
@@ -464,6 +1235,7 @@ unsafe extern "C" fn on_combo(combo: Ptr, data: Ptr) {
         }
     }
 }
+
 unsafe extern "C" fn on_favorite(_: Ptr, data: Ptr) {
     let s = &mut *(data as *mut State);
     if let Some(i) = s.selected {
@@ -476,25 +1248,69 @@ unsafe extern "C" fn on_favorite(_: Ptr, data: Ptr) {
         }
     }
 }
+
 unsafe fn button(s: &State, label: &str, cb: *const (), data: Ptr) -> Ptr {
     let b = (s.g.gtk_button_new_with_label)(c(label).as_ptr());
     s.g.connect(b, "clicked", cb, data);
     b
 }
-unsafe fn labeled_scale(s: &State, parent: Ptr, name: &str, min: f64, max: f64, value: f64) -> Ptr {
-    let row = (s.g.gtk_box_new)(0, 8);
-    let label = (s.g.gtk_label_new)(c(name).as_ptr());
-    (s.g.gtk_widget_set_size_request)(label, 105, -1);
-    (s.g.gtk_label_set_xalign)(label, 0.0);
-    (s.g.gtk_box_append)(row, label);
-    let scale = (s.g.gtk_scale_new_with_range)(0, min, max, 1.0);
-    (s.g.gtk_scale_set_draw_value)(scale, 1);
-    (s.g.gtk_widget_set_hexpand)(scale, 1);
-    (s.g.gtk_range_set_value)(scale, value);
-    (s.g.gtk_box_append)(row, scale);
-    (s.g.gtk_box_append)(parent, row);
-    scale
+
+/// One row: a caption, a slider and an exact numeric field, all in the same units.
+unsafe fn labeled_scale(
+    g: &Gtk,
+    parent: Ptr,
+    name: &str,
+    spec: &FieldSpec,
+    data: Ptr,
+) -> (Ptr, Ptr) {
+    let row = (g.gtk_box_new)(0, 8);
+    let label = (g.gtk_label_new)(c(name).as_ptr());
+    (g.gtk_widget_set_size_request)(label, 120, -1);
+    (g.gtk_label_set_xalign)(label, 0.0);
+    (g.gtk_box_append)(row, label);
+    let scale = (g.gtk_scale_new_with_range)(
+        0,
+        spec.min * spec.scale,
+        spec.max * spec.scale,
+        spec.step * spec.scale,
+    );
+    (g.gtk_scale_set_draw_value)(scale, 1);
+    (g.gtk_scale_set_digits)(scale, spec.digits as c_int);
+    (g.gtk_widget_set_hexpand)(scale, 1);
+    (g.gtk_range_set_value)(scale, spec.neutral * spec.scale);
+    (g.gtk_box_append)(row, scale);
+    let entry = (g.gtk_entry_new)();
+    (g.gtk_editable_set_width_chars)(entry, 7);
+    (g.gtk_editable_set_text)(
+        entry,
+        c(&format_ui_value(spec, spec.neutral * spec.scale)).as_ptr(),
+    );
+    (g.gtk_box_append)(row, entry);
+    g.connect(entry, "activate", on_field_activate as *const (), data);
+    (g.gtk_box_append)(parent, row);
+    (scale, entry)
 }
+
+/// Builds all manual rows. Takes the loaded GTK API and the two widget arrays so the
+/// caller keeps a shared borrow of `State` while the new widgets are stored.
+unsafe fn build_controls(
+    g: &Gtk,
+    root: Ptr,
+    scales: &mut [Ptr; 14],
+    fields: &mut [Ptr; 14],
+    data: Ptr,
+) {
+    let manual = (g.gtk_box_new)(1, 3);
+    for index in 0..FIELDS.len() {
+        let spec = &FIELDS[index];
+        let (scale, entry) = labeled_scale(g, manual, spec.label, spec, data);
+        scales[index] = scale;
+        fields[index] = entry;
+        g.connect(scale, "value-changed", on_adjust as *const (), data);
+    }
+    (g.gtk_box_append)(root, manual);
+}
+
 unsafe fn create_window(data: Ptr) {
     let s = &mut *(data as *mut State);
     if !s.window.is_null() {
@@ -504,8 +1320,8 @@ unsafe fn create_window(data: Ptr) {
     s.window = (g.gtk_application_window_new)(s.app);
     (g.gtk_window_set_title)(s.window, c"NexoraColor".as_ptr());
     (g.gtk_window_set_icon_name)(s.window, c(APP_ID).as_ptr());
-    (g.gtk_window_set_default_size)(s.window, 1180, 780);
-    (g.gtk_widget_set_size_request)(s.window, 780, 500);
+    (g.gtk_window_set_default_size)(s.window, 1180, 860);
+    (g.gtk_widget_set_size_request)(s.window, 900, 620);
     s.g.connect(s.window, "close-request", on_close as *const (), data);
     let root = (g.gtk_box_new)(1, 10);
     for set in [
@@ -531,8 +1347,7 @@ unsafe fn create_window(data: Ptr) {
     (g.gtk_box_append)(root, header);
     let pictures = (g.gtk_box_new)(0, 10);
     (g.gtk_widget_set_vexpand)(pictures, 1);
-    for (name, before) in [("ДО · оригинал", true), ("ПОСЛЕ · предпросмотр", false)]
-    {
+    for (name, before) in [("ДО · оригинал", true), ("ПОСЛЕ · предпросмотр", false)] {
         let panel = (g.gtk_box_new)(1, 6);
         (g.gtk_widget_set_hexpand)(panel, 1);
         (g.gtk_widget_set_vexpand)(panel, 1);
@@ -551,31 +1366,61 @@ unsafe fn create_window(data: Ptr) {
         }
     }
     (g.gtk_box_append)(root, pictures);
-    let library = (g.gtk_box_new)(0, 8);
+    let actions = (g.gtk_box_new)(0, 8);
+    for mode in AutoMode::ALL {
+        let callback = match mode {
+            AutoMode::NeutralBalance => on_auto_neutral as *const (),
+            AutoMode::CinemaSoft => on_auto_cinema as *const (),
+            AutoMode::HighContrast => on_auto_high as *const (),
+        };
+        let b = button(s, mode.label(), callback, data);
+        let slot = match mode {
+            AutoMode::NeutralBalance => 0,
+            AutoMode::CinemaSoft => 1,
+            AutoMode::HighContrast => 2,
+        };
+        s.auto_buttons[slot] = b;
+        (g.gtk_box_append)(actions, b);
+    }
+    s.reset_button = button(s, "Сброс", on_reset as *const (), data);
+    (g.gtk_box_append)(actions, s.reset_button);
+    s.undo_button = button(s, "↶ Отменить", on_undo as *const (), data);
+    (g.gtk_box_append)(actions, s.undo_button);
+    s.redo_button = button(s, "↷ Повторить", on_redo as *const (), data);
+    (g.gtk_box_append)(actions, s.redo_button);
+    s.compare_button = button(s, "До/После", on_compare as *const (), data);
+    (g.gtk_box_append)(actions, s.compare_button);
+    s.preset_save_button = button(s, "Сохранить пресет", on_preset_save as *const (), data);
+    (g.gtk_box_append)(actions, s.preset_save_button);
+    s.preset_load_button = button(s, "Загрузить пресет", on_preset_load as *const (), data);
+    (g.gtk_box_append)(actions, s.preset_load_button);
+    s.studio_button = button(
+        s,
+        "Передать в NexoraStudio",
+        on_studio as *const (),
+        data,
+    );
+    (g.gtk_box_append)(actions, s.studio_button);
+    (g.gtk_box_append)(root, actions);
+    let library_box = (g.gtk_box_new)(0, 8);
     (g.gtk_box_append)(
-        library,
+        library_box,
         button(s, "Импорт LUT .cube", on_import as *const (), data),
     );
     s.search = (g.gtk_entry_new)();
     (g.gtk_entry_set_placeholder_text)(s.search, c"Поиск сохранённых LUT".as_ptr());
     (g.gtk_widget_set_hexpand)(s.search, 1);
-    (g.gtk_box_append)(library, s.search);
+    (g.gtk_box_append)(library_box, s.search);
     s.combo = (g.gtk_combo_box_text_new)();
     (g.gtk_widget_set_hexpand)(s.combo, 1);
-    (g.gtk_box_append)(library, s.combo);
+    (g.gtk_box_append)(library_box, s.combo);
     s.favorite = button(s, "☆ В избранное", on_favorite as *const (), data);
-    (g.gtk_box_append)(library, s.favorite);
-    (g.gtk_box_append)(root, library);
-    let controls = (g.gtk_box_new)(1, 3);
-    s.brightness = labeled_scale(s, controls, "Яркость", -100., 100., 0.);
-    s.contrast = labeled_scale(s, controls, "Контраст", -100., 100., 0.);
-    s.saturation = labeled_scale(s, controls, "Насыщенность", -100., 100., 0.);
-    s.intensity = labeled_scale(s, controls, "Сила LUT", 0., 100., 100.);
-    for scale in [s.brightness, s.contrast, s.saturation, s.intensity] {
-        s.g.connect(scale, "value-changed", on_adjust as *const (), data);
-    }
-    (g.gtk_box_append)(root, controls);
-    s.status = (g.gtk_label_new)(c"PNG · .cube 1D/3D · источник не изменяется".as_ptr());
+    (g.gtk_box_append)(library_box, s.favorite);
+    (g.gtk_box_append)(root, library_box);
+    build_controls(g, root, &mut s.scales, &mut s.fields, data);
+    s.status = (g.gtk_label_new)(
+        c"PNG · .cube 1D/3D · пресеты JSON · NexoraStudio: eq+colorbalance".as_ptr(),
+    );
     (g.gtk_label_set_xalign)(s.status, 0.0);
     (g.gtk_label_set_ellipsize)(s.status, 3);
     (g.gtk_box_append)(root, s.status);
@@ -583,7 +1428,10 @@ unsafe fn create_window(data: Ptr) {
     s.g.connect(s.search, "changed", on_search as *const (), data);
     s.timer = (g.g_timeout_add)(30, Some(on_timer), data);
     s.refresh_library();
+    s.sync_controls();
+    s.update_history_buttons();
 }
+
 unsafe extern "C" fn on_activate(app: Ptr, data: Ptr) {
     (*(data as *mut State)).app = app;
     create_window(data);
@@ -591,6 +1439,7 @@ unsafe extern "C" fn on_activate(app: Ptr, data: Ptr) {
     let present = (*(data as *mut State)).g.gtk_window_present;
     present(window);
 }
+
 unsafe extern "C" fn on_application_open(
     app: Ptr,
     files: *mut Ptr,
@@ -612,6 +1461,7 @@ unsafe extern "C" fn on_application_open(
     (s.g.g_free)(p.cast());
     s.open_image(path);
 }
+
 fn startup_error(text: &str) {
     eprintln!("NexoraColor: {text}");
     if std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
@@ -621,9 +1471,14 @@ fn startup_error(text: &str) {
             .status();
     }
 }
+
 fn main() {
     if std::env::args_os().any(|a| a == "--version") {
         println!("NexoraColor {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if std::env::args_os().any(|a| a == "--nexora-info") {
+        print!("{}", nexora::contract_summary());
         return;
     }
     unsafe {
@@ -647,6 +1502,8 @@ fn main() {
             None => Vec::new(),
         };
         let (tx, rx) = mpsc::channel();
+        let grade = Grade::neutral();
+        let history = History::new(Snapshot::new("старт", &grade));
         let mut s = Box::new(State {
             g,
             app: null_mut(),
@@ -655,15 +1512,21 @@ fn main() {
             before: null_mut(),
             after: null_mut(),
             title: null_mut(),
-            brightness: null_mut(),
-            contrast: null_mut(),
-            saturation: null_mut(),
-            intensity: null_mut(),
+            scales: [null_mut(); 14],
+            fields: [null_mut(); 14],
             search: null_mut(),
             combo: null_mut(),
             combo_handler: 0,
             favorite: null_mut(),
             save_button: null_mut(),
+            undo_button: null_mut(),
+            redo_button: null_mut(),
+            compare_button: null_mut(),
+            reset_button: null_mut(),
+            studio_button: null_mut(),
+            preset_save_button: null_mut(),
+            preset_load_button: null_mut(),
+            auto_buttons: [null_mut(); 3],
             dialog: null_mut(),
             dialog_kind: None,
             timer: 0,
@@ -673,16 +1536,26 @@ fn main() {
             visible: Vec::new(),
             selected: None,
             lut: None,
+            lut_path: None,
+            lut_mix: 1.0,
             source: None,
             preview: None,
             source_path: None,
-            adjustments: Adjustments::default(),
+            grade,
+            history,
+            effect: Effect::None,
+            effect_intensity: 1.0,
+            compare_original: false,
             generation: 0,
             dirty: false,
+            pending_history: None,
             last_change: Instant::now(),
             working: false,
             loading: false,
             saving: false,
+            auto_working: false,
+            writing: false,
+            syncing: false,
             tx,
             rx,
         });

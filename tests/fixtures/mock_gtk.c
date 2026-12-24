@@ -1,12 +1,29 @@
-/* Scripted GTK double; pixel processing and PNG are real, GTK is not. */
+/* Scripted GTK double; pixel processing, PNG, LUT, presets and JSON are real, GTK is not.
+ *
+ * The default script reproduces the original end-to-end scenario. Set NC_TEST_SCRIPT to a
+ * comma separated list to drive other paths:
+ *   click:<label>        emit "clicked" on the button whose current label matches
+ *   set:<index>=<value>  set the n-th slider created (0 = first manual row, «Яркость»)
+ *   entry:<index>=<text> type into the n-th numeric field and press Enter
+ *   text:<value>         type into the LUT search entry
+ *   close                emit "close-request" on the window
+ * Dialog destinations come from NC_TEST_IMAGE, NC_TEST_LUT, NC_TEST_OUTPUT,
+ * NC_TEST_PRESET_OUT/IN and NC_TEST_STUDIO_SEQ (comma separated list, one per call);
+ * NC_TEST_SAVE_SEQ is the same for repeated PNG saves.
+ */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
 #include <unistd.h>
 typedef struct Signal{char *name;void (*f)(void);void *data;unsigned long id;int blocked;struct Signal *next;} Signal;
-typedef struct Obj{char *tag,*label,*path;double value;Signal *signals;struct Obj *next;} Obj;
-static Obj *objects,*window,*firstscale;static unsigned long sid=1;static int scale_count;static int (*timer)(void *);static void *timer_data;
+typedef struct Obj{char *tag,*label,*path;double value;Signal *signals;struct Obj *next;
+                   char *resolved;int resolved_done;int numeric;} Obj;
+static Obj *objects,*window;static unsigned long sid=1;
+static Obj *scale_list[64];static int scale_total;
+static Obj *numeric_list[64];static int numeric_total;
+static int (*timer)(void *);static void *timer_data;
+static int save_seq,studio_seq;
 static Obj *obj(const char*t){Obj*o=calloc(1,sizeof(*o));o->tag=strdup(t);o->next=objects;objects=o;return o;}
 static Signal *sig(Obj*o,const char*n){for(Signal*s=o->signals;s;s=s->next)if(!strcmp(s->name,n))return s;return NULL;}
 static void emit0(Obj*o,const char*n){if(!o)return;Signal*s=sig(o,n);if(s&&!s->blocked)((void(*)(void*,void*))s->f)(o,s->data);}
@@ -34,7 +51,7 @@ void gtk_box_append(void*a,void*b){(void)a;(void)b;}
 #define VOID_INT(n) void n(void*a,int b){(void)a;(void)b;}
 VOID_INT(gtk_widget_set_hexpand) VOID_INT(gtk_widget_set_vexpand) VOID_INT(gtk_widget_set_sensitive)
 VOID_INT(gtk_widget_set_margin_top) VOID_INT(gtk_widget_set_margin_bottom) VOID_INT(gtk_widget_set_margin_start) VOID_INT(gtk_widget_set_margin_end)
-VOID_INT(gtk_picture_set_can_shrink) VOID_INT(gtk_scale_set_draw_value)
+VOID_INT(gtk_picture_set_can_shrink) VOID_INT(gtk_scale_set_draw_value) VOID_INT(gtk_scale_set_digits)
 void gtk_widget_set_size_request(void*a,int b,int c){(void)a;(void)b;(void)c;}
 void *gtk_label_new(const char*s){Obj*o=obj("label");o->label=strdup(s);return o;}
 void gtk_label_set_text(Obj*o,const char*s){free(o->label);o->label=strdup(s);logline(s);}
@@ -45,7 +62,8 @@ void gtk_button_set_label(Obj*o,const char*s){free(o->label);o->label=strdup(s);
 void *gtk_picture_new(void){return obj("picture");}
 void gtk_picture_set_paintable(void*a,Obj*b){(void)a;if(!b)return;unsigned char*p=(unsigned char*)b->path;char s[100];snprintf(s,sizeof(s),"pixel:%u,%u,%u,%u",p[0],p[1],p[2],p[3]);logline(s);}
 void *gdk_memory_texture_new(int w,int h,int fmt,Obj*b,size_t stride){(void)w;(void)h;(void)fmt;(void)stride;Obj*o=obj("texture");o->path=b->path;return o;}
-void *gtk_scale_new_with_range(int a,double b,double c,double d){(void)a;(void)b;(void)c;(void)d;Obj*o=obj("scale");if(!scale_count++)firstscale=o;return o;}
+void *gtk_scale_new_with_range(int a,double b,double c,double d){(void)a;(void)b;(void)c;(void)d;Obj*o=obj("scale");
+ if(scale_total<64){scale_list[scale_total++]=o;}return o;}
 void gtk_range_set_value(Obj*o,double v){o->value=v;emit0(o,"value-changed");}
 double gtk_range_get_value(Obj*o){return o->value;}
 void *gtk_combo_box_text_new(void){return obj("combo");}
@@ -56,18 +74,71 @@ int gtk_combo_box_get_active(Obj*o){return (int)o->value;}
 void *gtk_entry_new(void){return obj("entry");}
 void gtk_entry_set_placeholder_text(void*a,const char*b){(void)a;(void)b;}
 const char *gtk_editable_get_text(Obj*o){return o->label?o->label:"";}
+void gtk_editable_set_text(Obj*o,const char*s){free(o->label);o->label=strdup(s);}
+void gtk_editable_set_width_chars(Obj*o,int chars){o->numeric=chars;if(numeric_total<64)numeric_list[numeric_total++]=o;}
 void *gtk_file_chooser_native_new(const char*a,void*b,int action,const char*d,const char*e){(void)b;(void)d;(void)e;Obj*o=obj("dialog");o->value=action;o->label=strdup(a);return o;}
 void gtk_file_chooser_set_current_name(void*a,const char*b){(void)a;(void)b;}
-static const char *dialog_path(Obj*o){return getenv(o->value==1?"NC_TEST_OUTPUT":strstr(o->label,"LUT")?"NC_TEST_LUT":"NC_TEST_IMAGE");}
-void *gtk_file_chooser_get_file(Obj*o){Obj*f=obj("file");f->path=(char*)dialog_path(o);return f;}
-void gtk_native_dialog_show(Obj*o){Signal*s=sig(o,"response");if(s&&dialog_path(o))((void(*)(void*,int,void*))s->f)(o,-3,s->data);}
+/* Reads the n-th comma separated entry of an environment variable (static buffer). */
+static const char *nth_env(const char*name,int index){const char*v=getenv(name);if(!v)return NULL;
+ static char out[4096];int current=0;const char*start=v;
+ for(;;){const char*comma=strchr(start,',');size_t len=comma?(size_t)(comma-start):strlen(start);
+  if(current==index){if(len>=sizeof(out))len=sizeof(out)-1;memcpy(out,start,len);out[len]=0;return out;}
+  if(!comma){return NULL;}start=comma+1;current++;}}
+static const char *dialog_path(Obj*o){int is_save=o->value==1;const char*title=o->label?o->label:"";
+ if(is_save){
+  if(strstr(title,"пресет"))return getenv("NC_TEST_PRESET_OUT");
+  if(strstr(title,"NexoraStudio"))return nth_env("NC_TEST_STUDIO_SEQ",studio_seq++);
+  const char*seq=nth_env("NC_TEST_SAVE_SEQ",save_seq++);
+  if(seq)return seq;
+  return getenv("NC_TEST_OUTPUT");}
+ if(strstr(title,"LUT"))return getenv("NC_TEST_LUT");
+ if(strstr(title,"пресет"))return getenv("NC_TEST_PRESET_IN");
+ return getenv("NC_TEST_IMAGE");}
+static void resolve(Obj*o){if(o->resolved_done)return;o->resolved_done=1;const char*p=dialog_path(o);
+ o->resolved=p?strdup(p):NULL;}
+void *gtk_file_chooser_get_file(Obj*o){resolve(o);Obj*f=obj("file");f->path=o->resolved;return f;}
+void gtk_native_dialog_show(Obj*o){resolve(o);Signal*s=sig(o,"response");
+ if(s&&o->resolved)((void(*)(void*,int,void*))s->f)(o,-3,s->data);}
 void gtk_native_dialog_destroy(void*a){(void)a;}
 static void tick(int count){for(int i=0;i<count;i++){usleep(10000);if(timer)timer(timer_data);}}
-int g_application_run(Obj*app,int argc,char**argv){
- if(argc>1){Obj*f=obj("file");f->path=argv[1];Obj*files[]={f};Signal*s=sig(app,"open");if(s)((void(*)(void*,void**,int,const char*,void*))s->f)(app,(void**)files,1,"",s->data);}else emit0(app,"activate");
- tick(30);emit0(button("Импорт LUT .cube"),"clicked");tick(30);
- for(Obj*o=objects;o;o=o->next)if(!strcmp(o->tag,"entry")){o->label=strdup("LoOk");logline("gtk:search");emit0(o,"changed");break;}
+static void click(const char*label){Obj*b=button(label);char line[256];
+ if(!b){snprintf(line,sizeof(line),"click-missing:%s",label);logline(line);return;}
+ emit0(b,"clicked");}
+static void set_scale(int index,double value){if(index<0||index>=scale_total){logline("set-missing");return;}
+ gtk_range_set_value(scale_list[index],value);}
+static void set_entry(int index,const char*text){if(index<0||index>=numeric_total){logline("entry-missing");return;}
+ gtk_editable_set_text(numeric_list[index],text);emit0(numeric_list[index],"activate");}
+static void set_search(const char*text){for(Obj*o=objects;o;o=o->next)if(!strcmp(o->tag,"entry")&&!o->numeric){
+ o->label=strdup(text);logline("gtk:search");emit0(o,"changed");break;}}
+static void close_window(void){if(window){Signal*s=sig(window,"close-request");if(s)((int(*)(void*,void*))s->f)(window,s->data);}}
+static void default_script(void){
+ click("Импорт LUT .cube");tick(30);
+ set_search("LoOk");
  emit0(button("☆ В избранное"),"clicked");
- if(firstscale)gtk_range_set_value(firstscale,10);tick(30);emit0(button("Сохранить как PNG"),"clicked");tick(30);
- if(window){Signal*s=sig(window,"close-request");if(s)((int(*)(void*,void*))s->f)(window,s->data);}return 0;
-}
+ set_scale(0,10);tick(30);
+ click("Сохранить как PNG");tick(30);
+ close_window();}
+static void run_script(void){
+ const char*script=getenv("NC_TEST_SCRIPT");
+ if(!script){default_script();return;}
+ char*copy=strdup(script);
+ for(char*tok=strtok(copy,",");tok;tok=strtok(NULL,",")){
+  while(*tok==' ')tok++;
+  if(!strncmp(tok,"click:",6))click(tok+6);
+  else if(!strncmp(tok,"set:",4)){int index=-1;double value=0;
+   if(sscanf(tok+4,"%d=%lf",&index,&value)==2)set_scale(index,value);else logline("set-broken");}
+  else if(!strncmp(tok,"entry:",6)){int index=-1;char text[128];
+   if(sscanf(tok+6,"%d=%127s",&index,text)==2)set_entry(index,text);else logline("entry-broken");}
+  else if(!strncmp(tok,"text:",5))set_search(tok+5);
+  else if(!strcmp(tok,"close")){close_window();free(copy);return;}
+  else logline("script-unknown");
+  tick(45);}
+ free(copy);
+ close_window();}
+int g_application_run(Obj*app,int argc,char**argv){
+ if(argc>1){Obj*f=obj("file");f->path=argv[1];Obj*files[]={f};Signal*s=sig(app,"open");
+  if(s)((void(*)(void*,void**,int,const char*,void*))s->f)(app,(void**)files,1,"",s->data);}
+ else emit0(app,"activate");
+ tick(30);
+ run_script();
+ return 0;}

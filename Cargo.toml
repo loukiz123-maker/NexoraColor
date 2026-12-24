@@ -1,9 +1,9 @@
 [package]
 name = "nexoracolor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.82"
-description = "Standalone image color preview and LUT viewer"
+description = "Standalone image colour grading, LUT viewer and NexoraStudio grade bridge"
 
 [profile.release]
 lto = true
